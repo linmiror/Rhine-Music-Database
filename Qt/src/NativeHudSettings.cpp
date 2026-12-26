@@ -91,7 +91,7 @@ QString settingsCategory(SettingsSchema::SectionId section, const QString &id = 
         return "tuning";
     }
     if (id == "desktop-lyrics" || id == "menu-bar-lyrics" || id == "lyrics-blur" ||
-        id == "lyrics-font-scale" || id == "cantonese-spelling") {
+        id == "lyrics-script" || id == "lyrics-font-scale" || id == "cantonese-spelling") {
         return "lyrics";
     }
     if (id == "global-shortcuts-settings" || id == "archive-shortcuts-settings" || id == "motion") {

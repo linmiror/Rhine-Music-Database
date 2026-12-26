@@ -178,6 +178,8 @@ set(RHINE_PLAYBACK_SOURCES
     Qt/src/PluginControl.h
     Qt/src/LyricsController.cpp
     Qt/src/LyricsController.h
+    Qt/src/LyricsScript.cpp
+    Qt/src/LyricsScript.h
     Qt/src/MusicPlayer.cpp
     Qt/src/MusicPlayer.h
     Qt/src/PlaybackQueue.cpp
@@ -452,9 +454,21 @@ else()
     if(MSVC)
         target_compile_options(RhinePlaybackCore PRIVATE /utf-8)
     endif()
+    qt_add_resources(
+        RhinePlaybackCore "rhine_lyrics_script"
+        PREFIX "/lyrics-script" BASE "Qt/resources/lyrics-script"
+        FILES Qt/resources/lyrics-script/st-characters.tsv Qt/resources/lyrics-script/st-phrases.tsv
+              Qt/resources/lyrics-script/ts-characters.tsv Qt/resources/lyrics-script/ts-phrases.tsv)
     set(RHINE_SYSTEM_CORE RhinePlaybackCore)
 endif()
 add_library(RhineCore STATIC ${RHINE_CORE_SOURCES})
+if(RHINE_MOBILE_PLATFORM)
+    qt_add_resources(
+        RhineCore "rhine_lyrics_script"
+        PREFIX "/lyrics-script" BASE "Qt/resources/lyrics-script"
+        FILES Qt/resources/lyrics-script/st-characters.tsv Qt/resources/lyrics-script/st-phrases.tsv
+              Qt/resources/lyrics-script/ts-characters.tsv Qt/resources/lyrics-script/ts-phrases.tsv)
+endif()
 if(RHINE_DISTRIBUTION STREQUAL "appstore")
     target_compile_definitions(RhineCore PUBLIC RHINE_APP_STORE=1)
     if(RHINE_ECHO_SIREN_TEST)
@@ -1723,6 +1737,37 @@ if(WIN32 AND RHINE_ENABLE_D3D12_BACKEND)
     add_test(NAME qt_windows_vulkan_overlay_regression COMMAND RhinePresentationBackendRegression --vulkan)
     set_tests_properties(qt_windows_vulkan_overlay_regression PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+qt_add_executable(RhineIssue278Regression Qt/tests/Issue278Checks.cpp)
+target_link_libraries(RhineIssue278Regression PRIVATE RhineCore)
+if(WIN32)
+    target_link_libraries(RhineIssue278Regression PRIVATE Psapi)
+endif()
+target_include_directories(RhineIssue278Regression PRIVATE Qt/src)
+if(MSVC)
+    target_compile_options(RhineIssue278Regression PRIVATE /utf-8)
+endif()
+add_test(NAME qt_issue278_regression COMMAND RhineIssue278Regression
+                                           "${CMAKE_CURRENT_SOURCE_DIR}/output/resources")
+set_tests_properties(qt_issue278_regression PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+# Lyrics script fault injection: compile LyricsScript.cpp against a test-only
+# resource and a no-op product resource initializer, without linking RhineCore.
+qt_add_executable(RhineIssue278FaultRegression Qt/tests/Issue278FaultChecks.cpp Qt/src/LyricsScript.cpp)
+qt_add_resources(RhineIssue278FaultRegression "lyrics_script_test"
+                 PREFIX "/lyrics-script"
+                 BASE "Qt/resources/lyrics-script"
+                 FILES Qt/resources/lyrics-script/st-characters.tsv
+                       Qt/resources/lyrics-script/st-phrases.tsv
+                       Qt/resources/lyrics-script/ts-characters.tsv
+                       Qt/resources/lyrics-script/ts-phrases.tsv)
+target_link_libraries(RhineIssue278FaultRegression PRIVATE Qt6::Core)
+target_include_directories(RhineIssue278FaultRegression PRIVATE Qt/src)
+if(MSVC)
+    target_compile_options(RhineIssue278FaultRegression PRIVATE /utf-8)
+endif()
+add_test(NAME qt_issue278_fault_regression COMMAND RhineIssue278FaultRegression)
+set_tests_properties(qt_issue278_fault_regression PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # 所有桌面 CTest 及其子进程都禁止 Host 访问平台凭据，包括走正式启动路径的用例。
 get_property(rhine_regression_tests DIRECTORY PROPERTY TESTS)

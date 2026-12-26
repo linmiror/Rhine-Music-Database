@@ -1343,6 +1343,9 @@ function deployApp(qt, config, buildDirectory, existingBundle = '') {
             path.join(ffmpeg, 'build.json'),
         );
     }
+    const opencc = path.join(thirdParty, 'OpenCC');
+    fs.mkdirSync(opencc, { recursive: true });
+    fs.cpSync('licenses/OpenCC', opencc, { recursive: true });
     fs.copyFileSync('vendor/qrcodegen/qrcodegen.hpp', path.join(resources, 'qrcodegen-LICENSE.hpp'));
     fs.cpSync('licenses/Qt', path.join(resources, 'Qt-Licenses'), {
         recursive: true,

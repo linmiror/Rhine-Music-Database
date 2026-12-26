@@ -7,12 +7,33 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QPointer>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <algorithm>
 #include <cmath>
 
 namespace {
 constexpr int CACHE_LIMIT = 12;
+constexpr quint64 StartRevisionMask = (quint64(1) << 52) - 1;
+constexpr double MaxExactJsonInteger = 9007199254740991.0;
+
+quint64 initialDocumentRevision() {
+    const quint64 value = QRandomGenerator::global()->generate64() & StartRevisionMask;
+    return value == 0 ? quint64(1) : value;
+}
+
+bool readDocumentRevision(const QJsonValue &value, quint64 *revision) {
+    if (!value.isDouble()) {
+        return false;
+    }
+    const double number = value.toDouble();
+    if (!std::isfinite(number) || number < 0.0 || number > MaxExactJsonInteger ||
+        std::floor(number) != number) {
+        return false;
+    }
+    *revision = static_cast<quint64>(number);
+    return true;
+}
 
 QString comparable(QString value) {
     static const QRegularExpression remove(QStringLiteral("[\\s\\p{P}\\p{S}]"),
@@ -133,6 +154,10 @@ bool LyricsController::hasNeteaseLyrics() const {
 void LyricsController::rebuildProviders() {
     m_providers.clear();
     m_apis.clear();
+    if (!m_host) {
+        sirenSource = QStringLiteral("siren");
+        return;
+    }
     const auto &registry = ProviderRegistry::instance();
     for (const auto &id : registry.ids()) {
         if (id == "local" || !registry.capability(id, "lyrics", false)) {
@@ -170,9 +195,20 @@ void LyricsController::reloadProviders() {
     emit changed();
 }
 
-LyricsController::LyricsController(Host *host, QObject *parent) : QObject(parent), m_host(host) {
-    connect(host, &Host::pluginsReloaded, this, &LyricsController::reloadProviders);
+LyricsController::LyricsController(Host *host, QObject *parent)
+    : QObject(parent), m_host(host), m_documentRevision(initialDocumentRevision()) {
     rebuildProviders();
+    if (!host) {
+        return;
+    }
+    m_lyricsScriptMode = LyricsScript::modeFromPreference(host->preference("lyrics-script"));
+    connect(host, &Host::pluginsReloaded, this, &LyricsController::reloadProviders);
+    connect(host, &Host::preferenceChanged, this, [this](const QString &key, const QString &value) {
+        if (key == QLatin1String("lyrics-script")) {
+            const bool retry = LyricsScript::resetFailedLoads();
+            applyLyricsScriptPreference(value, retry);
+        }
+    });
     bool validOffset = false;
     const auto savedOffset = host->preference("lyrics-global-offset-ms").toDouble(&validOffset);
     if (validOffset && std::isfinite(savedOffset)) {
@@ -182,6 +218,36 @@ LyricsController::LyricsController(Host *host, QObject *parent) : QObject(parent
     if (host->cacheManager()) {
         migrateLegacyCache();
     }
+}
+
+const QJsonObject &LyricsController::document() const {
+    if (m_lyricsScriptMode == LyricsScript::Mode::Original) {
+        return m_document;
+    }
+    if (!m_scriptDocumentValid) {
+        m_scriptDocument = LyricsScript::convertDocument(m_document, m_lyricsScriptMode);
+        m_scriptDocumentValid = true;
+    }
+    return m_scriptDocument;
+}
+
+void LyricsController::invalidateScriptDocument() {
+    m_scriptDocument = {};
+    m_scriptDocumentValid = false;
+}
+
+void LyricsController::applyLyricsScriptPreference(const QString &value, bool retryAfterFailure) {
+    const auto mode = LyricsScript::modeFromPreference(value);
+    if (mode == m_lyricsScriptMode) {
+        if (retryAfterFailure && mode != LyricsScript::Mode::Original) {
+            invalidateScriptDocument();
+            emit changed();
+        }
+        return;
+    }
+    m_lyricsScriptMode = mode;
+    invalidateScriptDocument();
+    emit changed();
 }
 
 QString LyricsController::trackKey(const QJsonObject &track) {
@@ -243,11 +309,14 @@ int LyricsController::activeLineIndex(const QJsonObject &document, double positi
 
 void LyricsController::clear() {
     if (remoteCommand("clear", {})) {
+        invalidateScriptDocument();
         return;
     }
     ++m_generation;
     currentKey.clear();
     m_document = {};
+    ++m_documentRevision;
+    invalidateScriptDocument();
     m_starts.clear();
     status = "idle";
     message.clear();
@@ -852,6 +921,8 @@ QString LyricsController::memoryKey(const Pending &pending, const CacheKey &sele
 void LyricsController::accept(QJsonObject document, const Pending &pending, bool cacheResult) {
     document["trackKey"] = trackKey(pending->track);
     m_document = document;
+    ++m_documentRevision;
+    invalidateScriptDocument();
     m_starts.clear();
     for (const auto &line : document["lines"].toArray()) {
         m_starts.append(line.toObject()["startMs"].toDouble());
@@ -1020,6 +1091,9 @@ void LyricsController::loadLocal(const QJsonObject &track, const Pending &pendin
 }
 
 bool LyricsController::remoteCommand(const QString &method, QJsonObject arguments) {
+    if (!m_host) {
+        return false;
+    }
     auto connection = m_host->playbackConnection();
     if (!connection) {
         return false;
@@ -1031,6 +1105,7 @@ bool LyricsController::remoteCommand(const QString &method, QJsonObject argument
 
 QJsonObject LyricsController::playbackSnapshot() const {
     return {{"document", m_document},
+            {"documentRevision", qint64(m_documentRevision)},
             {"status", status},
             {"message", message},
             {"key", currentKey},
@@ -1043,7 +1118,23 @@ QJsonObject LyricsController::playbackSnapshot() const {
 }
 
 void LyricsController::applyPlaybackSnapshot(const QJsonObject &snapshot) {
-    m_document = snapshot["document"].toObject();
+    const auto incomingDocument = snapshot["document"].toObject();
+    quint64 incomingRevision = 0;
+    if (readDocumentRevision(snapshot.value(QStringLiteral("documentRevision")), &incomingRevision)) {
+        if (incomingRevision != m_documentRevision) {
+            m_document = incomingDocument;
+            m_documentRevision = incomingRevision;
+            invalidateScriptDocument();
+        }
+    } else if (m_lyricsScriptMode == LyricsScript::Mode::Original) {
+        m_document = incomingDocument;
+        ++m_documentRevision;
+        invalidateScriptDocument();
+    } else if (m_document != incomingDocument) {
+        m_document = incomingDocument;
+        ++m_documentRevision;
+        invalidateScriptDocument();
+    }
     status = snapshot["status"].toString("idle");
     message = snapshot["message"].toString();
     currentKey = snapshot["key"].toString();

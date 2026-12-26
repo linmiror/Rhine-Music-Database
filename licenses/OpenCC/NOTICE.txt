@@ -1,0 +1,23 @@
+OpenCC data dictionaries — attribution notice
+
+This product includes normalized data tables derived from OpenCC version 1.4.2.
+OpenCC project: https://github.com/BYVoid/OpenCC
+Pinned source: https://github.com/BYVoid/OpenCC/tree/ver.1.4.2
+Upstream data files (https://raw.githubusercontent.com/BYVoid/OpenCC/ver.1.4.2/):
+- data/dictionary/STCharacters.txt — 36026 bytes, SHA-256 A0CA1601C70648CF48B33C3C6210CCBECC5C7EEAD4B4C3DAF76587BA2C03582B
+- data/dictionary/STPhrases.txt — 1007834 bytes, SHA-256 F6EAB5E5C6DD7640597878D3DFC6599EE1279D2BC91561EADD8E114194E2925A
+- data/dictionary/TSCharacters.txt — 104516 bytes, SHA-256 737C21C66F55A419DD6956CB3089476CDEFC5A36877452631617696DF1E5D925
+- data/dictionary/TSPhrases.txt — 8786 bytes, SHA-256 362FA1B9A7D6EDD04B462A32E12C9FEF3ADAE822AB1DEE9C83561CC37C06CB1F
+- LICENSE — 9165 bytes, SHA-256 B534E465949558EEC2597B04F5092B5E161236A68DFBFD04D547592AC3964308
+
+Modifications made for Rhine Music Database:
+- Removed comments and blank lines.
+- Kept only the first candidate of each tab-separated entry and normalized the
+  result to UTF-8 (without BOM) TSV files with LF line endings.
+- Verified that duplicate keys are rejected and that each source and target has
+  the same number of Unicode code points.
+- Bundled as data files under Qt/resources/lyrics-script/.
+
+No OpenCC source code is included or linked. The OpenCC data tables are
+licensed under the Apache License, Version 2.0; see the accompanying LICENSE
+file (upstream OpenCC LICENSE, unmodified).

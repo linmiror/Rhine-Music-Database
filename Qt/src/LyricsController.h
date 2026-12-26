@@ -1,4 +1,5 @@
 #pragma once
+#include "LyricsScript.h"
 #include "MusicApi.h"
 #include <QHash>
 #include <map>
@@ -26,9 +27,7 @@ class LyricsController : public QObject {
     double globalOffsetMs() const {
         return m_globalOffsetMs;
     }
-    const QJsonObject &document() const {
-        return m_document;
-    }
+    const QJsonObject &document() const;
     QString status = "idle";
     QString message;
     QString currentKey;
@@ -77,6 +76,10 @@ class LyricsController : public QObject {
     QHash<QString, qint64> m_lastLyricRequest;
     QHash<QString, qint64> m_lyricsRetryAfter;
     QJsonObject m_document;
+    quint64 m_documentRevision = 1;
+    LyricsScript::Mode m_lyricsScriptMode = LyricsScript::Mode::Original;
+    mutable QJsonObject m_scriptDocument;
+    mutable bool m_scriptDocumentValid = false;
     QVector<double> m_starts;
     QJsonArray m_cache;
     QJsonObject m_localSources;
@@ -99,4 +102,6 @@ class LyricsController : public QObject {
     void lookup(const Pending &pending, std::function<void(bool)> done);
     void loadOnline(const Pending &pending);
     void migrateLegacyCache();
+    void invalidateScriptDocument();
+    void applyLyricsScriptPreference(const QString &value, bool retryAfterFailure = false);
 };

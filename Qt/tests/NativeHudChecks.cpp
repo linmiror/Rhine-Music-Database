@@ -219,7 +219,7 @@ bool checkSettingsSchema() {
         {SettingsSchema::SectionId::Audio, audio},
         {SettingsSchema::SectionId::Playback,
          {
-             "playback-preset", "lyrics-font-scale", "lyrics-blur",
+             "playback-preset", "lyrics-script", "lyrics-font-scale", "lyrics-blur",
 #if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
              "cantonese-spelling",
 #endif
@@ -15418,7 +15418,7 @@ bool runNativeHudChecks(const QString &root, Glyphs &glyphs) {
             const bool desktopSettings = hasAction(hud.hits, "settings:category:playback");
             if (desktopSettings) {
                 categories = {"playback", "lyrics", "interface", "sources", "graphics", "storage"};
-                reachableSettings.append({"expand:lyrics-font-scale", "expand:lyrics-blur", "plugins"});
+                reachableSettings.append({"expand:lyrics-script", "expand:lyrics-font-scale", "expand:lyrics-blur", "plugins"});
                 if constexpr (LyricPronunciation::Available) {
                     reachableSettings.append("expand:cantonese-spelling");
                 }
