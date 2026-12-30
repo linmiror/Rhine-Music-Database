@@ -7,6 +7,9 @@ permissions:
   actions: read
   contents: write
 
+env:
+  GH_REPO: ${{ github.repository }}
+
 jobs:
   release:
     runs-on: ubuntu-latest
