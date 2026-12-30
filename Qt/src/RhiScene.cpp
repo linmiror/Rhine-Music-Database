@@ -5395,7 +5395,11 @@ void RhiScene::setLightingEnabled(bool enabled) {
  */
 QImage renderReference(const QString &root, const QJsonObject &frame, const QJsonObject &item,
                        const QImage &cover, QSize size, const SceneDrawBuffers &buffers, quint64 *drawCalls,
-                       const RhineRender::Settings *settings, const QHash<QString, QColor> &spineColors) {
+                       const RhineRender::Settings *settings, const QHash<QString, QColor> &spineColors,
+                       bool *renderUnavailable) {
+    if (renderUnavailable) {
+        *renderUnavailable = false;
+    }
     // Vulkan 实例与离屏表面都必须比 QRhi 活得久：先声明者后析构。
 #if RHINE_HAVE_VULKAN_TYPES
     QVulkanInstance vulkan;
@@ -5454,7 +5458,26 @@ QImage renderReference(const QString &root, const QJsonObject &frame, const QJso
     }
 #endif
     if (!rhi) {
+        if (renderUnavailable) {
+            *renderUnavailable = true;
+            qWarning().noquote()
+                << QStringLiteral("renderReference: no RHI device; reference rendering unavailable");
+            return {};
+        }
         qFatal("No RHI device for reference render");
+    }
+    if (renderUnavailable) {
+        const QRhiDriverInfo info = rhi->driverInfo();
+        const QString deviceName = QString::fromUtf8(info.deviceName);
+        if (info.deviceType == QRhiDriverInfo::CpuDevice ||
+            deviceName.contains(QStringLiteral("Microsoft Basic Render Driver"), Qt::CaseInsensitive)) {
+            *renderUnavailable = true;
+            qWarning().noquote()
+                << QStringLiteral("renderReference: software RHI adapter unavailable for reference rendering "
+                                  "(backend=%1, device=%2)")
+                       .arg(QString::fromLatin1(rhi->backendName()), deviceName);
+            return {};
+        }
     }
     QRhiCommandBuffer *cb = nullptr;
     if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess) {

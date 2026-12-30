@@ -425,6 +425,9 @@ if(RHINE_DISTRIBUTION STREQUAL "appstore")
     list(REMOVE_ITEM RHINE_PLAYBACK_SOURCES ${RHINE_PLUGIN_CORE_SOURCES} Qt/src/PluginService.cpp Qt/src/PluginControl.cpp)
     list(REMOVE_ITEM RHINE_APP_SOURCES Qt/tests/NativeHostChecks.cpp Qt/tests/NativeMusicChecks.cpp Qt/tests/SessionChecks.cpp)
 endif()
+if(WIN32)
+    list(APPEND RHINE_APP_SOURCES Qt/tests/Issue271ShellChecks.cpp)
+endif()
 list(TRANSFORM RHINE_APP_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 if(APPLE)
     enable_language(OBJCXX)
@@ -1485,14 +1488,20 @@ if(APPLE)
     set(RHINE_OFFLINE_QPA cocoa)
 endif()
 if(NOT IOS)
+    set(RHINE_PORTRAIT_FROST_BLUR_QPA ${RHINE_OFFLINE_QPA})
+    if(WIN32)
+        # 参考渲染需要原生 Windows QPA 才能建立 Vulkan 实例；offscreen 插件不支持 Vulkan。
+        set(RHINE_PORTRAIT_FROST_BLUR_QPA windows)
+    endif()
     rhine_add_test(qt_portrait_frost_blur_regression ui.portrait.render_frost_blur ui
                    "竖屏磨砂模糊渲染"
+                   REQUIRES gpu
                    COMMAND RhineMusicDatabase --self-test --portrait-frost-blur)
     set_tests_properties(
         qt_portrait_frost_blur_regression
         PROPERTIES
             ENVIRONMENT
-            "QT_QPA_PLATFORM=${RHINE_OFFLINE_QPA};RHINE_RESOURCES=${CMAKE_CURRENT_SOURCE_DIR}/output/resources")
+            "QT_QPA_PLATFORM=${RHINE_PORTRAIT_FROST_BLUR_QPA};RHINE_RESOURCES=${CMAKE_CURRENT_SOURCE_DIR}/output/resources")
 endif()
 set_tests_properties(
     qt_offline
@@ -1572,7 +1581,7 @@ target_link_libraries(RhineNativeHudRegression PRIVATE RhineCore)
 qt_add_resources(RhineNativeHudRegression "rhine_hud_test_animation" PREFIX "/animation"
                  BASE "Assets/animation" FILES Assets/animation/boot-tracks.json)
 if(MSVC)
-    target_compile_options(RhineNativeHudRegression PRIVATE /utf-8)
+    target_compile_options(RhineNativeHudRegression PRIVATE /utf-8 /bigobj)
 endif()
 rhine_add_test(qt_native_hud_regression ui.hud.verify_navigation ui
                "原生面板布局、导航与交互"
@@ -1964,6 +1973,26 @@ rhine_add_test(qt_spectrum_regression audio.spectrum.analyze_samples unit
                COMMAND RhineSpectrumRegression)
 rhine_add_test(qt_spectrum_benchmark audio.spectrum.measure_fft benchmark
                "固定双声道采样的 FFT 耗时" COMMAND RhineSpectrumRegression --benchmark)
+
+# Fence-only acquire 純狀態機回歸（header-only，不需要 GPU 或顯示視窗）。
+find_package(Vulkan QUIET)
+if(TARGET Vulkan::Vulkan OR Vulkan_INCLUDE_DIR)
+    qt_add_executable(RhineVulkanAcquireStateTests Qt/tests/VulkanAcquireStateTests.cpp)
+    target_include_directories(RhineVulkanAcquireStateTests PRIVATE Qt/src)
+    if(Vulkan_INCLUDE_DIR)
+        target_include_directories(RhineVulkanAcquireStateTests PRIVATE "${Vulkan_INCLUDE_DIR}")
+    endif()
+    target_link_libraries(RhineVulkanAcquireStateTests PRIVATE Qt6::Core)
+    if(TARGET Vulkan::Vulkan)
+        target_link_libraries(RhineVulkanAcquireStateTests PRIVATE Vulkan::Vulkan)
+    endif()
+    if(MSVC)
+        target_compile_options(RhineVulkanAcquireStateTests PRIVATE /utf-8)
+    endif()
+    rhine_add_test(qt_vulkan_acquire_state_regression render.vulkan.acquire_state unit
+                   "Vulkan acquire 状态机"
+                   COMMAND RhineVulkanAcquireStateTests)
+endif()
 if(WIN32)
     # Explicit desktop integration probe; default CTest must never alter the user's desktop.
     qt_add_executable(RhineWallpaperProbe Qt/tests/WallpaperChecks.cpp Qt/src/DesktopWallpaper.cpp
@@ -1996,6 +2025,40 @@ if(RHINE_FFX_VK_AVAILABLE AND TARGET Qt6::GuiPrivate)
     endif()
 endif()
 
+# Issue #271 回饋 R2：以假 Vulkan 回呼驅動 VulkanPresenter 的有界空閒探針、held
+# 延後重建與 present fallback；不需要 GPU，僅供回歸測試。
+if(RHINE_FFX_VK_AVAILABLE AND TARGET Qt6::GuiPrivate AND TARGET Qt6::Gui)
+    qt_add_executable(RhineIssue271R2Regression Qt/tests/Issue271R2Checks.cpp)
+    target_include_directories(RhineIssue271R2Regression PRIVATE Qt/src)
+    target_link_libraries(RhineIssue271R2Regression PRIVATE Qt6::Gui Qt6::GuiPrivate)
+    if(MSVC)
+        target_compile_options(RhineIssue271R2Regression PRIVATE /utf-8)
+    endif()
+    rhine_add_test(qt_vulkan_presenter_regression render.vulkan.presenter_idle unit
+                   "VulkanPresenter 空闲探针与延迟重建"
+                   COMMAND RhineIssue271R2Regression)
+endif()
+
+# Issue #271 R3：FgBackend 有界 GPU 空閒探針與 resize/release 延後路徑回歸。
+if(RHINE_FFX_VK_AVAILABLE AND TARGET FidelityFX::SDK AND TARGET Qt6::GuiPrivate AND TARGET Qt6::Gui)
+    qt_add_executable(RhineIssue271R2FaultRegression Qt/tests/Issue271FgBackendChecks.cpp)
+    target_include_directories(RhineIssue271R2FaultRegression PRIVATE Qt/src)
+    target_compile_definitions(RhineIssue271R2FaultRegression PRIVATE RHINE_FSR3_VULKAN=1)
+    target_link_libraries(RhineIssue271R2FaultRegression PRIVATE Qt6::Gui Qt6::GuiPrivate FidelityFX::SDK)
+    # FidelityFX::SDK 的 Vulkan 依赖 PUBLIC 传播，使 vulkan-1.dll 成为加载期依赖；无 Vulkan 运行库时会在 main() 的 return 77 跳过逻辑前以 0xc0000135 退出，故改为延迟加载。
+    if(MSVC)
+        target_compile_options(RhineIssue271R2FaultRegression PRIVATE /utf-8)
+        target_link_options(RhineIssue271R2FaultRegression PRIVATE "/DELAYLOAD:vulkan-1.dll")
+        target_link_libraries(RhineIssue271R2FaultRegression PRIVATE delayimp)
+    endif()
+    rhine_add_test(qt_fg_backend_idle_regression render.vulkan.fg_backend_idle integration
+                   "FgBackend 空闲探针与延迟释放" REQUIRES vulkan
+                   COMMAND RhineIssue271R2FaultRegression)
+    if(WIN32)
+        set_tests_properties(qt_fg_backend_idle_regression PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows")
+    endif()
+endif()
+
 if(WIN32 OR APPLE)
     target_sources(RhineAudioStreamRegression PRIVATE Qt/src/AppStorage.cpp)
     target_sources(RhineAudioOutputRegression PRIVATE Qt/src/AppStorage.cpp)
@@ -2011,6 +2074,14 @@ if(WIN32 AND RHINE_ENABLE_D3D12_BACKEND)
         Qt/src/CrashDiagnostics.cpp Qt/src/render/RhiPresentationBackend.cpp
         Qt/src/render/PresentationWindow.cpp Qt/src/render/SceneLayerHost.cpp
         Qt/src/WindowsRoundedCorners.cpp)
+    if(RHINE_FFX_VK_AVAILABLE AND TARGET Qt6::GuiPrivate)
+        target_sources(RhinePresentationBackendRegression PRIVATE
+            Qt/src/AppStorage.cpp Qt/src/fg/VulkanPresenter.cpp
+            Qt/src/render/VulkanPresentationBackend.cpp)
+        target_compile_definitions(RhinePresentationBackendRegression PRIVATE
+            RHINE_ISSUE271_VULKAN_BACKEND_TEST=1
+            RHINE_VULKAN_PRESENTATION=1)
+    endif()
     set_target_properties(RhinePresentationBackendRegression PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
     target_include_directories(RhinePresentationBackendRegression PRIVATE Qt/src)
     target_link_libraries(RhinePresentationBackendRegression PRIVATE Qt6::Quick Qt6::GuiPrivate dwmapi)
@@ -2021,6 +2092,9 @@ if(WIN32 AND RHINE_ENABLE_D3D12_BACKEND)
     rhine_add_test(qt_windows_vulkan_overlay_regression render.vulkan.present_overlay integration
                    "Windows Vulkan 叠加层呈现" REQUIRES vulkan
                    COMMAND RhinePresentationBackendRegression --vulkan)
+    rhine_add_test(qt_windows_vulkan_backend_regression render.vulkan.present_backend integration
+                   "Windows Vulkan 后端呈现" REQUIRES vulkan
+                   COMMAND RhinePresentationBackendRegression --vulkan-backend)
 endif()
 
 # 所有桌面 CTest 及其子进程都禁止 Host 访问平台凭据，包括走正式启动路径的用例。

@@ -1,4 +1,5 @@
 #include "VulkanPresenter.h"
+#include "VulkanAcquireState.h"
 
 #include <QDebug>
 #include <QSize>
@@ -12,15 +13,6 @@
 #include <rhi/qrhi_platform.h>
 
 namespace {
-
-// 同时在飞的帧数。2 就够：acquire 一次、渲染一次，present 前不会再有第三帧。
-// 帧槽存在的唯一理由是"acquire 信号量必须在提交消费完之后才能复用"，
-// 而提交有没有消费完只有围栏能回答。
-constexpr int kFrameSlots = 2;
-
-// acquire 的等待上限。交换链失效（窗口最小化、拖到别的显示器）时
-// vkAcquireNextImageKHR 可能长时间不返回；给个上限把"卡死"降级成"这一帧跳过"。
-constexpr quint64 kAcquireTimeoutNs = 1'000'000'000ull;
 
 VkExtent2D chooseExtent(const VkSurfaceCapabilitiesKHR &capabilities, QSize requested)
 {
@@ -48,6 +40,15 @@ VkCompositeAlphaFlagBitsKHR chooseCompositeAlpha(VkCompositeAlphaFlagsKHR suppor
 
 }  // namespace
 
+struct PresenterAcquireOps
+{
+    VulkanPresenter::Private *d = nullptr;
+    VkResult acquireNextImage(quint32 *index, VkFence fence);
+    VkResult waitFence(VkFence fence, quint64 timeoutNs);
+    VkResult resetFence(VkFence fence);
+    VkResult createFence(VkFence *out);
+};
+
 struct VulkanPresenter::Private
 {
     QRhi *rhi = nullptr;
@@ -68,9 +69,10 @@ struct VulkanPresenter::Private
     bool needsRecreate = false;
     bool usable = false;
     bool paramsInstalled = false;
-    // RHINE_FG_PRESENT_SYNC=idle 时退回 vkDeviceWaitIdle + 无等待信号量的 present。
-    // 这是排障用的安全通道：如果 Qt 没有消费 setQueueSubmitParams（比如离屏帧
-    // 走了另一条提交路径），默认路径会在 present 上挂死，而这条通道能先把画面跑通。
+    // RHINE_FG_PRESENT_SYNC=idle 时退回无等待信号量的 present，并以有界的
+    // GPU 空闲 fence 等待此前队列工作完成。这是排障用的安全通道：如果 Qt 没有
+    // 消费 setQueueSubmitParams（比如离屏帧走了另一条提交路径），默认路径会在
+    // present 上挂死，而这条通道能先把画面跑通。
     bool forceIdleSync = false;
     // 静默降级只警告一次：硬同步会让帧生成掉到同步节奏，不能悄悄发生。
     bool warnedIdleFallback = false;
@@ -85,17 +87,36 @@ struct VulkanPresenter::Private
     // 消费掉它的信号量，所以永远不需要额外的围栏来回收它。
     QVector<VkSemaphore> renderDone;
 
-    VkSemaphore acquireSemaphore[kFrameSlots]{};
-    VkSemaphore submitWaitSemaphore[kFrameSlots]{};
-    VkFence slotFence[kFrameSlots]{};
-    bool slotInUse[kFrameSlots]{};
-    // 空提交已经把 submitWaitSemaphore 置为有信号。只有在 Qt 真的等过它之后
-    // （present 等到了 renderDone，就证明渲染提交消费过它）才能再次 signal，
-    // 否则"signal 一个已经 signaled 的二进制信号量"是非法用法。
-    bool submitWaitPending[kFrameSlots]{};
-    int slot = 0;
-    int lastSlot = -1;
+    // fence-only acquire 的状态机持有唯一 acquireFence 与 held 状态；held 期间只
+    // 非阻塞轮询同一个 fence，不再 acquire、也不向 queue 提交等待工作。
+    PresenterAcquireOps acquireOps;
+    RhineVulkanAcquire::State acquireState;
+    RhineVulkanAcquire::Machine<PresenterAcquireOps> acquire;
+    Private() : acquireOps{this}, acquire(acquireOps, acquireState) {}
+
+    // 最近一次成功 acquire 返回、尚未被 present 验证消费的帧。新的 acquire 尝试、
+    // resize/release 时清除；installSubmitParams/present 用它拒绝过期或重复注入。
+    bool acquiredFramePending = false;
     quint32 lastImageIndex = 0;
+
+    // 最近一次 vkCreateSwapchainKHR 失败/放弃后，旧链可能已被驱动 retire，下次重建
+    // 不得再把它作为 oldSwapchain。
+    bool swapchainMayBeRetired = false;
+    // held 期间只记下目标尺寸；等 fence 确认 signal 后才允许销毁旧链并重建。
+    bool pendingRecreate = false;
+    QSize pendingRecreateExtent;
+    // acquire 中完成 held 归还后的重建标记：下一次 resize(force) 直接确认已建好。
+    bool rebuiltAfterHeld = false;
+
+    // 按需提交的空 VkSubmitInfo + fence：fence 信号表示此前同一队列的提交都已完成。
+    // 只在重建/退回同步路径/释放时触发，正常每帧上屏不使用、不等待它。
+    VkFence idleFence = VK_NULL_HANDLE;
+    bool idleProbePending = false;
+    bool gpuIdleConfirmed = false;
+    quint64 gpuSubmissions = 0;
+    quint64 idleProbeSubmission = 0;
+    quint64 gpuIdleWaitCount = 0;
+    quint64 swapchainGeneration = 0;
 
     // QRhi 只保存指针，所以这份参数必须比 setQueueSubmitParams 活得更久。
     QRhiVulkanQueueSubmitParams params{};
@@ -106,13 +127,13 @@ struct VulkanPresenter::Private
     QString error;
 
     PFN_vkGetDeviceProcAddr getDeviceProcAddr = nullptr;
-    PFN_vkDeviceWaitIdle deviceWaitIdle = nullptr;
+    PFN_vkQueueSubmit queueSubmit = nullptr;
+    PFN_vkGetFenceStatus getFenceStatus = nullptr;
     PFN_vkCreateSwapchainKHR createSwapchain = nullptr;
     PFN_vkDestroySwapchainKHR destroySwapchain = nullptr;
     PFN_vkGetSwapchainImagesKHR getSwapchainImages = nullptr;
     PFN_vkAcquireNextImageKHR acquireNextImage = nullptr;
     PFN_vkQueuePresentKHR queuePresent = nullptr;
-    PFN_vkQueueSubmit queueSubmit = nullptr;
     PFN_vkCreateSemaphore createSemaphore = nullptr;
     PFN_vkDestroySemaphore destroySemaphore = nullptr;
     PFN_vkCreateFence createFence = nullptr;
@@ -142,6 +163,8 @@ struct VulkanPresenter::Private
 
 namespace {
 
+bool createSwapchain(VulkanPresenter::Private *d);
+
 void destroySwapchainObjects(VulkanPresenter::Private *d)
 {
     if (!d || d->device == VK_NULL_HANDLE)
@@ -165,7 +188,180 @@ void destroySwapchainObjects(VulkanPresenter::Private *d)
     if (d->swapchain != VK_NULL_HANDLE && d->destroySwapchain)
         d->destroySwapchain(d->device, d->swapchain, nullptr);
     d->swapchain = VK_NULL_HANDLE;
+    d->swapchainMayBeRetired = false;
 }
+
+constexpr quint64 kGpuIdleFirstWaitNs = 20'000'000ull;
+
+bool submitGpuIdleProbe(VulkanPresenter::Private *d)
+{
+    if (d->gpuIdleConfirmed)
+        return true;
+    if (d->idleProbePending)
+        return true;
+    if (!d->createFence || !d->queueSubmit || !d->getFenceStatus
+        || d->device == VK_NULL_HANDLE || d->queue == VK_NULL_HANDLE)
+    {
+        d->error = QStringLiteral("FG present: GPU 空闲探针缺少必要的函数或队列");
+        return false;
+    }
+    if (d->idleFence == VK_NULL_HANDLE)
+    {
+        VkFenceCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        const VkResult created = d->createFence(d->device, &info, nullptr, &d->idleFence);
+        if (created != VK_SUCCESS)
+        {
+            d->error = QStringLiteral("FG present: 创建 GPU 空闲 fence 失败（%1）").arg(int(created));
+            return false;
+        }
+    }
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.waitSemaphoreCount = 0;
+    submit.commandBufferCount = 0;
+    submit.signalSemaphoreCount = 0;
+    const VkResult result = d->queueSubmit(d->queue, 1, &submit, d->idleFence);
+    if (result != VK_SUCCESS)
+    {
+        d->error = QStringLiteral("FG present: 提交 GPU 空闲探针失败（%1）").arg(int(result));
+        return false;
+    }
+    d->idleProbePending = true;
+    d->gpuIdleConfirmed = false;
+    d->idleProbeSubmission = d->gpuSubmissions;
+    ++d->gpuIdleWaitCount;
+    return true;
+}
+
+bool finishGpuIdleProbe(VulkanPresenter::Private *d)
+{
+    const VkResult reset = d->resetFences(d->device, 1, &d->idleFence);
+    if (reset != VK_SUCCESS)
+    {
+        d->error = QStringLiteral("FG present: 重置 GPU 空闲 fence 失败（%1）").arg(int(reset));
+        return false;
+    }
+    d->idleProbePending = false;
+    // 探针只覆盖它提交前的队列工作；若期间又提交了新工作，需要再探一次。
+    d->gpuIdleConfirmed = (d->idleProbeSubmission == d->gpuSubmissions);
+    return d->gpuIdleConfirmed;
+}
+
+bool pollGpuIdle(VulkanPresenter::Private *d, quint64 timeoutNs)
+{
+    if (d->gpuIdleConfirmed)
+        return true;
+    if (!submitGpuIdleProbe(d))
+        return false;
+    VkResult result = d->getFenceStatus(d->device, d->idleFence);
+    if (result == VK_SUCCESS)
+        return finishGpuIdleProbe(d);
+    if (result == VK_NOT_READY && timeoutNs == 0)
+        return false;
+    if (result != VK_NOT_READY)
+    {
+        d->error = QStringLiteral("FG present: 查询 GPU 空闲 fence 失败（%1）").arg(int(result));
+        return false;
+    }
+    result = d->waitForFences(d->device, 1, &d->idleFence, VK_TRUE, timeoutNs);
+    if (result == VK_SUCCESS)
+        return finishGpuIdleProbe(d);
+    if (result == VK_TIMEOUT)
+        return false;
+    d->error = QStringLiteral("FG present: 等待 GPU 空闲 fence 失败（%1）").arg(int(result));
+    return false;
+}
+
+void noteGpuWorkSubmitted(VulkanPresenter::Private *d)
+{
+    // 任何新的队列提交都让旧的“GPU 已空闲”结论失效；下一次需要重建时再按需探针。
+    d->gpuIdleConfirmed = false;
+    ++d->gpuSubmissions;
+}
+
+// 先异步/有界地等 GPU 空闲，再完成被推迟的交换链重建。返回 false 且 error 为空
+// 表示 GPU 仍未空闲，pendingRecreate 保持原样，调用方稍后重试；error 非空表示失败。
+bool completePendingRecreate(VulkanPresenter::Private *d, quint64 waitNs)
+{
+    if (!d->pendingRecreate || d->acquireState.held)
+        return false;
+    const QSize pendingExtent =
+        d->pendingRecreateExtent.isValid() ? d->pendingRecreateExtent : d->extent;
+    if (!pollGpuIdle(d, waitNs))
+        return false;
+
+    d->pendingRecreate = false;
+    d->acquiredFramePending = false;
+    d->paramsInstalled = false;
+    d->params = {};
+    d->needsRecreate = false;
+    const QSize previous = d->extent;
+    d->extent = pendingExtent;
+    // 旧交换链上的帧、视图与信号量必须在确认 GPU 空闲后才销毁；重建以
+    // oldSwapchain=null 进行，避免驱动仍持有旧链时再把它交出去。
+    destroySwapchainObjects(d);
+    if (!createSwapchain(d))
+    {
+        d->usable = false;
+        d->rebuiltAfterHeld = false;
+        d->extent = previous;
+        return false;
+    }
+    if (!d->acquire.ensureFence())
+    {
+        d->error = QStringLiteral("FG present: 重建后缺少可用的 acquire fence（%1）")
+                       .arg(int(d->acquire.lastVkResult()));
+        d->usable = false;
+        d->rebuiltAfterHeld = false;
+        d->extent = previous;
+        return false;
+    }
+    d->rebuiltAfterHeld = true;
+    return true;
+}
+
+}  // namespace
+
+/// VulkanAcquireState::Machine 的 Vulkan 适配器：Machine 只做状态转移与采样，
+/// 所有系统调用集中在这里。调用仍全部发生在 GUI/渲染同一线程。
+VkResult PresenterAcquireOps::acquireNextImage(quint32 *index, VkFence fence)
+    {
+        if (!d || !d->acquireNextImage || d->device == VK_NULL_HANDLE
+            || d->swapchain == VK_NULL_HANDLE)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        return d->acquireNextImage(d->device, d->swapchain,
+                                   RhineVulkanAcquire::kAcquireTimeoutNs, VK_NULL_HANDLE,
+                                   fence, index);
+}
+
+VkResult PresenterAcquireOps::waitFence(VkFence fence, quint64 timeoutNs)
+    {
+        if (!d || !d->waitForFences || d->device == VK_NULL_HANDLE)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        return d->waitForFences(d->device, 1, &fence, VK_TRUE, timeoutNs);
+}
+
+VkResult PresenterAcquireOps::resetFence(VkFence fence)
+    {
+        if (!d || !d->resetFences || d->device == VK_NULL_HANDLE)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        return d->resetFences(d->device, 1, &fence);
+}
+
+VkResult PresenterAcquireOps::createFence(VkFence *out)
+    {
+        if (out)
+            *out = VK_NULL_HANDLE;
+        if (!d || !d->createFence || d->device == VK_NULL_HANDLE || !out)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        VkFenceCreateInfo fenceInfo{};
+        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fenceInfo.flags = 0;  // 传给 vkAcquireNextImageKHR 前必须 unsignaled
+        return d->createFence(d->device, &fenceInfo, nullptr, out);
+}
+
+namespace {
 
 bool loadProcedures(VulkanPresenter::Private *d, QVulkanInstance *instance)
 {
@@ -187,8 +383,8 @@ bool loadProcedures(VulkanPresenter::Private *d, QVulkanInstance *instance)
         return d->getDeviceProcAddr(d->device, name);
     };
 
-    d->deviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(loadDevice("vkDeviceWaitIdle"));
     d->queueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(loadDevice("vkQueueSubmit"));
+    d->getFenceStatus = reinterpret_cast<PFN_vkGetFenceStatus>(loadDevice("vkGetFenceStatus"));
     d->createSemaphore = reinterpret_cast<PFN_vkCreateSemaphore>(loadDevice("vkCreateSemaphore"));
     d->destroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(loadDevice("vkDestroySemaphore"));
     d->createFence = reinterpret_cast<PFN_vkCreateFence>(loadDevice("vkCreateFence"));
@@ -229,7 +425,7 @@ bool loadProcedures(VulkanPresenter::Private *d, QVulkanInstance *instance)
         return false;
     }
 
-    if (!d->deviceWaitIdle || !d->queueSubmit || !d->createSemaphore || !d->destroySemaphore
+    if (!d->queueSubmit || !d->getFenceStatus || !d->createSemaphore || !d->destroySemaphore
         || !d->createFence || !d->destroyFence || !d->waitForFences || !d->resetFences
         || !d->createImageView || !d->destroyImageView || !d->getSurfaceSupport
         || !d->getSurfaceCapabilities || !d->getSurfaceFormats || !d->getSurfacePresentModes)
@@ -428,7 +624,11 @@ bool createSwapchain(VulkanPresenter::Private *d)
     info.compositeAlpha = chooseCompositeAlpha(capabilities.supportedCompositeAlpha);
     info.presentMode = d->presentMode;
     info.clipped = VK_TRUE;
-    info.oldSwapchain = d->swapchain;
+    // 失败重建后旧链可能已被驱动 retire，绝不再把它作为 oldSwapchain；由 resize
+    // 在本次重建前先清掉旧句柄，这里只用仍可交接的链。
+    const bool passOldSwapchain =
+        d->swapchain != VK_NULL_HANDLE && !d->swapchainMayBeRetired;
+    info.oldSwapchain = passOldSwapchain ? d->swapchain : VK_NULL_HANDLE;
 
     // 事务式重建：新的交换链/视图/信号量全部在局部变量里建好，最后一步才替换
     // 旧状态。中途失败时旧交换链仍然完整可用，不会留下"视图没了但交换链还在"
@@ -439,6 +639,8 @@ bool createSwapchain(VulkanPresenter::Private *d)
     {
         d->error = QStringLiteral("FG present: vkCreateSwapchainKHR 失败（%1）").arg(int(result));
         d->usable = false;
+        if (passOldSwapchain)
+            d->swapchainMayBeRetired = true;
         return false;
     }
 
@@ -458,6 +660,8 @@ bool createSwapchain(VulkanPresenter::Private *d)
         if (newSwapchain != VK_NULL_HANDLE)
             d->destroySwapchain(d->device, newSwapchain, nullptr);
         d->usable = false;
+        if (passOldSwapchain)
+            d->swapchainMayBeRetired = true;
         d->error = message;
         return false;
     };
@@ -521,6 +725,7 @@ bool createSwapchain(VulkanPresenter::Private *d)
     d->renderDone = d->pendingSemaphores;
     d->pendingViews.clear();
     d->pendingSemaphores.clear();
+    d->swapchainMayBeRetired = false;
     // 新交换链的图像句柄全变了，复用间隔必须重新起算，否则第一次会算出天文数字。
     d->lastPresentNs.assign(d->images.size(), 0);
     d->imageReuseMs = 0.0;
@@ -528,6 +733,7 @@ bool createSwapchain(VulkanPresenter::Private *d)
     d->extent = QSize(int(extent.width), int(extent.height));
     d->needsRecreate = false;
     d->usable = true;
+    ++d->swapchainGeneration;
     return true;
 }
 
@@ -548,6 +754,13 @@ bool VulkanPresenter::supported(QRhi *rhi)
 bool VulkanPresenter::init(QRhi *rhi, VkSurfaceKHR surface, QSize extent, bool vsync)
 {
     d->error.clear();
+    // 上一次部分初始化（createSwapchain 成功但 fence 失败等）可能留下句柄；
+    // 重新初始化前必须先释放，不能让新状态覆盖旧句柄造成泄漏。
+    if (d->ready || d->swapchain != VK_NULL_HANDLE
+        || d->acquireState.fence != VK_NULL_HANDLE || d->device != VK_NULL_HANDLE
+        || d->instance != VK_NULL_HANDLE)
+        release();
+
     if (!supported(rhi))
     {
         d->error = QStringLiteral("FG present: 只支持 Vulkan 后端");
@@ -572,9 +785,6 @@ bool VulkanPresenter::init(QRhi *rhi, VkSurfaceKHR surface, QSize extent, bool v
         return false;
     }
 
-    if (d->ready)
-        release();
-
     d->rhi = rhi;
     d->instance = handles->inst->vkInstance();
     d->physicalDevice = handles->physDev;
@@ -584,7 +794,8 @@ bool VulkanPresenter::init(QRhi *rhi, VkSurfaceKHR surface, QSize extent, bool v
     d->surface = surface;
     d->extent = extent;
     d->vsync = vsync;
-    // 排障通道：强制走 vkDeviceWaitIdle + 无等待信号量的 present。
+    // 排障通道：强制走无等待信号量的 present，并在提交/呈现前用有界的
+    // GPU 空闲 fence 等待此前队列工作完成（不再调用无上限的 vkDeviceWaitIdle）。
     // 用环境变量而不是编译开关，是因为"Qt 到底有没有消费 setQueueSubmitParams"
     // 只有跑起来才知道，需要能不改代码就切过去验证。
     d->forceIdleSync = qEnvironmentVariable("RHINE_FG_PRESENT_SYNC").trimmed().toLower()
@@ -674,35 +885,16 @@ bool VulkanPresenter::init(QRhi *rhi, VkSurfaceKHR surface, QSize extent, bool v
 
     if (!createSwapchain(d.get()))
         return false;
-
-    VkSemaphoreCreateInfo semaphoreInfo{};
-    semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    // 不能带 SIGNALED：vkQueueSubmit 要求传入的围栏在调用时是无信号的。
-    // "槽还没被用过"这件事由 slotInUse 跟踪，不需要靠初始信号表达。
-    fenceInfo.flags = 0;
-
-    for (int i = 0; i < kFrameSlots; ++i)
+    // 交换链先建好，再确保有一个 unsignaled 的 acquire fence。
+    if (!d->acquire.ensureFence())
     {
-        VkResult result = d->createSemaphore(d->device, &semaphoreInfo, nullptr,
-                                             &d->acquireSemaphore[i]);
-        if (result == VK_SUCCESS)
-            result = d->createSemaphore(d->device, &semaphoreInfo, nullptr,
-                                        &d->submitWaitSemaphore[i]);
-        if (result == VK_SUCCESS)
-            result = d->createFence(d->device, &fenceInfo, nullptr, &d->slotFence[i]);
-        if (result != VK_SUCCESS)
-        {
-            d->error = QStringLiteral("FG present: 创建帧槽同步对象失败（%1）").arg(int(result));
-            return false;
-        }
-        d->slotInUse[i] = false;
+        d->error = QStringLiteral("FG present: 创建 acquire fence 失败（%1）")
+                       .arg(int(d->acquire.lastVkResult()));
+        d->usable = false;
+        return false;
     }
 
     d->ready = true;
-    d->slot = 0;
-    d->lastSlot = -1;
     qInfo().noquote() << "FG present: 已建立" << d->extent << "的交换链，格式"
                       << int(d->format) << "，共" << d->images.size() << "张图像";
     // 启动报告：一次把"这条 Vulkan 呈现链路处在什么配置"讲清楚。
@@ -714,37 +906,83 @@ bool VulkanPresenter::init(QRhi *rhi, VkSurfaceKHR surface, QSize extent, bool v
 
 void VulkanPresenter::release()
 {
-    if (d->device != VK_NULL_HANDLE && d->deviceWaitIdle)
-        d->deviceWaitIdle(d->device);
+    // 释放路径也只做一次有界等待：空提交的 fence 覆盖此前同一队列的所有工作。
+    // 超时绝不无限阻塞 GUI 线程；资源在无法确认 GPU 空闲时按既有 held 模式放弃句柄，
+    // 交由 QRhi 随后的 vkDestroyDevice 回收。
+    bool gpuIdle = false;
+    if (d->device != VK_NULL_HANDLE)
+        gpuIdle = pollGpuIdle(d.get(), kGpuIdleFirstWaitNs);
 
-    destroySwapchainObjects(d.get());
-
-    for (int i = 0; i < kFrameSlots; ++i)
+    // held 且 fence 仍未 signal：整套 swapchain/views/renderDone/fence 都放弃句柄，
+    // 不 reset、不 destroy，交由 vkDestroyDevice 回收。非 held 时空闲的 acquireFence
+    // 与交换链资源正常销毁；held 只有 wait(0)==SUCCESS 且 reset 成功才允许销毁。
+    const bool wasHeld = d->acquireState.held;
+    bool disposeResources = true;
+    VkFence acquireFence = d->acquireState.fence;
+    if (acquireFence != VK_NULL_HANDLE)
     {
-        if (d->acquireSemaphore[i] != VK_NULL_HANDLE && d->destroySemaphore)
-            d->destroySemaphore(d->device, d->acquireSemaphore[i], nullptr);
-        if (d->submitWaitSemaphore[i] != VK_NULL_HANDLE && d->destroySemaphore)
-            d->destroySemaphore(d->device, d->submitWaitSemaphore[i], nullptr);
-        if (d->slotFence[i] != VK_NULL_HANDLE && d->destroyFence)
-            d->destroyFence(d->device, d->slotFence[i], nullptr);
-        d->acquireSemaphore[i] = VK_NULL_HANDLE;
-        d->submitWaitSemaphore[i] = VK_NULL_HANDLE;
-        d->slotFence[i] = VK_NULL_HANDLE;
-        d->slotInUse[i] = false;
-        d->submitWaitPending[i] = false;
+        if (wasHeld)
+        {
+            disposeResources = d->acquire.fenceReleasedForDispose();
+            if (disposeResources && d->resetFences && d->destroyFence
+                && d->device != VK_NULL_HANDLE)
+            {
+                if (d->resetFences(d->device, 1, &acquireFence) == VK_SUCCESS)
+                    d->destroyFence(d->device, acquireFence, nullptr);
+                else
+                    disposeResources = false;
+            }
+            else
+            {
+                disposeResources = false;
+            }
+        }
+        else if (d->destroyFence && d->device != VK_NULL_HANDLE)
+        {
+            // 非 held：fence 已空闲且 unsignaled，不涉及未完成的 acquire 或 queue 工作，
+            // 可以直接销毁。
+            d->destroyFence(d->device, acquireFence, nullptr);
+        }
     }
 
+    if (disposeResources && gpuIdle && d->device != VK_NULL_HANDLE)
+        destroySwapchainObjects(d.get());
+
+    // 探针 fence 只有在已确认完成/重置后才可销毁；仍在飞时放弃句柄。
+    if (d->idleFence != VK_NULL_HANDLE)
+    {
+        if (!d->idleProbePending && d->destroyFence && d->device != VK_NULL_HANDLE)
+            d->destroyFence(d->device, d->idleFence, nullptr);
+        d->idleFence = VK_NULL_HANDLE;
+    }
+    d->idleProbePending = false;
+    d->gpuIdleConfirmed = false;
+    d->gpuSubmissions = 0;
+    d->idleProbeSubmission = 0;
+
+    // 无论是否放弃资源，都清掉本对象的句柄与使用标记，避免重复销毁或再次使用。
+    d->acquireState = RhineVulkanAcquire::State{};
+    d->acquiredFramePending = false;
+    d->lastImageIndex = 0;
+    d->swapchainMayBeRetired = false;
+    d->pendingRecreate = false;
+    d->pendingRecreateExtent = QSize();
+    d->rebuiltAfterHeld = false;
+
     d->hasPending = false;
+    d->pendingFrame = Frame{};
     d->paramsInstalled = false;
     d->params = {};
     d->ready = false;
     d->usable = false;
-    d->lastSlot = -1;
     d->needsRecreate = false;
     d->swapchain = VK_NULL_HANDLE;
     d->images.clear();
     d->views.clear();
     d->renderDone.clear();
+    d->pendingViews.clear();
+    d->pendingSemaphores.clear();
+    d->lastPresentNs.clear();
     d->device = VK_NULL_HANDLE;
     d->physicalDevice = VK_NULL_HANDLE;
     d->queue = VK_NULL_HANDLE;
@@ -766,27 +1004,146 @@ bool VulkanPresenter::resize(QSize extent, bool force)
         d->error = QStringLiteral("FG present: 无效的新尺寸");
         return false;
     }
-    // force 时无条件重建：OutOfDate 的交换链即使尺寸没变也已经不可用。
-    if (!force && extent == d->extent && d->swapchain != VK_NULL_HANDLE && d->usable)
+
+    const bool sameExtent = (extent == d->extent);
+    const bool hasSwapchain = (d->swapchain != VK_NULL_HANDLE);
+    // held 归还后已按 pendingRecreateExtent 建好新链，但那张归还的旧图已经销毁，
+    // 需要由 PresentationShell 的 recreate 流程再调用一次 resize(force=true)。
+    // 这里只确认并消费标记，让 backend 为新链重建包装目标，不重复建链。
+    if (d->rebuiltAfterHeld && force && !d->acquireState.held && d->usable && sameExtent
+        && !d->needsRecreate && !d->pendingRecreate)
+    {
+        d->rebuiltAfterHeld = false;
+        return true;
+    }
+
+    const RhineVulkanAcquire::ResizePlan plan = RhineVulkanAcquire::Machine<
+        PresenterAcquireOps>::planResize(d->acquireState.held, force, sameExtent, d->usable,
+                                         hasSwapchain);
+    if (plan == RhineVulkanAcquire::ResizePlan::DeferUntilHeldReturned)
+    {
+        // held 时不得销毁/重建交换链：旧链上仍有尚未归还的 image，销毁它违反
+        // VUID-vkDestroySwapchainKHR-swapchain-01282。只记下（并合并到最新的）目标
+        // 尺寸，等 acquire 确认 fence signal 后再重建。
+        d->pendingRecreate = true;
+        d->pendingRecreateExtent = extent;
+        return true;
+    }
+
+    // 之前因 GPU 未在首轮有界等待内空闲而推迟的重建：先重试完成它（合并最新尺寸）。
+    // 未就绪时返回 true 保持旧目标不变，由后续 resize/acquire 重试，不阻塞 GUI。
+    // 先消费可能存在的延后呈现：它仍绑定旧链，必须在销毁旧链之前提交。
+    flushDeferredPresent();
+    if (d->pendingRecreate)
+    {
+        d->pendingRecreateExtent = extent;
+        d->needsRecreate = false;
+        if (completePendingRecreate(d.get(),
+                                    d->idleProbePending ? 0 : kGpuIdleFirstWaitNs))
+            return true;
+        return d->error.isEmpty();
+    }
+
+    if (plan == RhineVulkanAcquire::ResizePlan::NoOp)
         return true;
 
-    flushDeferredPresent();
-    // 重建会销毁旧交换链；此时可能还有在飞的帧，先等 GPU 空闲。
-    // 这是 resize 路径上唯一的一次硬同步，不在每帧路径上。
-    if (d->deviceWaitIdle)
-        d->deviceWaitIdle(d->device);
+    // 重建会销毁旧交换链上的 view/renderDone；先确保此前队列提交（含刚被消费的
+    // 延后呈现）都已完成。第一次探针最多等 20ms，之后只非阻塞轮询，不无限挂起。
+    if (!pollGpuIdle(d.get(), d->idleProbePending ? 0 : kGpuIdleFirstWaitNs))
+    {
+        if (!d->error.isEmpty())
+            return false;
+        // 目标已记入 pending，避免 acquire 因旧的 needsRecreate 立即返回 OutOfDate
+        // 而触发外层重建计数；后续统一由 pendingRecreate 路径完成重建。
+        d->needsRecreate = false;
+        d->pendingRecreate = true;
+        d->pendingRecreateExtent = extent;
+        return true;
+    }
 
     const QSize previous = d->extent;
     d->extent = extent;
     d->needsRecreate = false;
+    d->pendingRecreate = false;
+    d->rebuiltAfterHeld = false;
+
+    // 上一次 vkCreateSwapchainKHR 失败/放弃后旧链可能已被驱动 retire：先销毁并清空，
+    // 本次绝不能把已 retire 的链再次作为 oldSwapchain。
+    if (d->swapchainMayBeRetired && d->swapchain != VK_NULL_HANDLE)
+        destroySwapchainObjects(d.get());
+
+    // 旧交换链上的帧与提交参数随本次重建失效。
+    d->acquiredFramePending = false;
+    d->paramsInstalled = false;
+    d->params = {};
+
     if (!createSwapchain(d.get()))
     {
-        // 重建失败时恢复旧尺寸：否则下一次 resize(同一尺寸) 会被"尺寸没变"提前返回，
-        // 调用方以为交换链已经好了，实际仍是坏的。
+        // 失败一律标为不可用，并恢复旧尺寸；后续 resize 可重试。
+        d->usable = false;
         d->extent = previous;
         return false;
     }
+
+    // acquireFence 在 init 创建一次，非 held 重建跨链复用空闲的 unsignaled fence；
+    // 只有 fence 意外缺失（如部分初始化失败重试）时才补建。
+    if (!d->acquire.ensureFence())
+    {
+        d->error = QStringLiteral("FG present: 重建后缺少可用的 acquire fence（%1）")
+                       .arg(int(d->acquire.lastVkResult()));
+        d->usable = false;
+        return false;
+    }
+
+    // 不做后台周期性 held 重建：恢复依赖 Expose/Resize/Show 事件触发本次 resize；
+    // 遮挡期间 acquire 只做非阻塞 fence 轮询。
     return true;
+}
+
+bool VulkanPresenter::confirmGpuIdle(int timeoutMs)
+{
+    if (!d->ready || d->device == VK_NULL_HANDLE || d->queue == VK_NULL_HANDLE)
+        return true;
+    const quint64 waitNs = timeoutMs > 0 ? quint64(timeoutMs) * 1'000'000ull : 0;
+    return pollGpuIdle(d.get(), waitNs);
+}
+
+void VulkanPresenter::abandon()
+{
+    // 不调用任何驱动等待或销毁：GPU 状态未知时由进程回收整套句柄。
+    d->acquireState = RhineVulkanAcquire::State{};
+    d->acquiredFramePending = false;
+    d->lastImageIndex = 0;
+    d->swapchainMayBeRetired = false;
+    d->pendingRecreate = false;
+    d->pendingRecreateExtent = QSize();
+    d->rebuiltAfterHeld = false;
+    d->hasPending = false;
+    d->pendingFrame = Frame{};
+    d->paramsInstalled = false;
+    d->params = {};
+    d->ready = false;
+    d->usable = false;
+    d->needsRecreate = false;
+    d->swapchain = VK_NULL_HANDLE;
+    d->images.clear();
+    d->views.clear();
+    d->renderDone.clear();
+    d->pendingViews.clear();
+    d->pendingSemaphores.clear();
+    d->lastPresentNs.clear();
+    d->idleFence = VK_NULL_HANDLE;
+    d->idleProbePending = false;
+    d->gpuIdleConfirmed = false;
+    d->gpuSubmissions = 0;
+    d->idleProbeSubmission = 0;
+    d->device = VK_NULL_HANDLE;
+    d->physicalDevice = VK_NULL_HANDLE;
+    d->queue = VK_NULL_HANDLE;
+    d->surface = VK_NULL_HANDLE;
+    d->instance = VK_NULL_HANDLE;
+    d->rhi = nullptr;
+    d->error.clear();
 }
 
 VulkanPresenter::AcquireResult VulkanPresenter::acquire(Frame *out)
@@ -802,110 +1159,136 @@ VulkanPresenter::AcquireResult VulkanPresenter::acquire(Frame *out)
         return AcquireResult::OutOfDate;
     }
 
+    // 先把上一次延后的呈现消费掉：它仍对应上一次 acquire 的图像，必须在清标记前 present。
     if (d->hasPending)
         flushDeferredPresent();
-    if (d->needsRecreate)
-        return AcquireResult::OutOfDate;
-
-    const int slot = d->slot;
-    if (d->slotInUse[slot])
+    // 延后帧已消费；从这里开始，上一次返回的帧不再是"最近一次成功 acquire"。
+    d->acquiredFramePending = false;
+    if (d->pendingRecreate && !d->acquireState.held)
     {
-        // 这个槽上一次的空提交还没完成，说明 acquire 信号量还被队列占着。
-        // 空提交没有任何命令，正常情况下这里几乎不会真的等。
-        const VkResult waitResult =
-            d->waitForFences(d->device, 1, &d->slotFence[slot], VK_TRUE, kAcquireTimeoutNs);
-        if (waitResult == VK_TIMEOUT)
-        {
-            d->error = QStringLiteral("FG present: 等待帧槽围栏超时");
-            return AcquireResult::Timeout;
-        }
-        if (waitResult != VK_SUCCESS)
-        {
-            d->error = QStringLiteral("FG present: 等待帧槽围栏失败（%1）").arg(int(waitResult));
-            return AcquireResult::Error;
-        }
-        d->resetFences(d->device, 1, &d->slotFence[slot]);
-    }
-
-    if (d->submitWaitPending[slot])
-    {
-        // 上一帧没有走到 present（调用方漏了 installSubmitParams，或 present 失败），
-        // 这个槽的 submitWaitSemaphore 还停在有信号状态。用一个"只等不信号"的空
-        // 提交把它消费掉，否则下一次 signal 同一个二进制信号量是非法用法。
-        VkPipelineStageFlags recoverStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        VkSubmitInfo recover{};
-        recover.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        recover.waitSemaphoreCount = 1;
-        recover.pWaitSemaphores = &d->submitWaitSemaphore[slot];
-        recover.pWaitDstStageMask = &recoverStage;
-        const VkResult recoverResult =
-            d->queueSubmit(d->queue, 1, &recover, d->slotFence[slot]);
-        if (recoverResult != VK_SUCCESS)
-        {
-            d->error = QStringLiteral("FG present: 回收悬空信号量失败（%1）").arg(int(recoverResult));
-            return AcquireResult::Error;
-        }
-        d->slotInUse[slot] = true;
-        d->submitWaitPending[slot] = false;
-        const VkResult waitResult =
-            d->waitForFences(d->device, 1, &d->slotFence[slot], VK_TRUE, kAcquireTimeoutNs);
-        if (waitResult != VK_SUCCESS)
-        {
-            d->error = QStringLiteral("FG present: 等待信号量回收提交失败（%1）").arg(int(waitResult));
-            return AcquireResult::Error;
-        }
-        d->resetFences(d->device, 1, &d->slotFence[slot]);
-    }
-
-    quint32 imageIndex = 0;
-    VkResult result = d->acquireNextImage(d->device, d->swapchain, kAcquireTimeoutNs,
-                                          d->acquireSemaphore[slot], VK_NULL_HANDLE, &imageIndex);
-    if (result == VK_TIMEOUT || result == VK_NOT_READY)
-    {
-        d->error = QStringLiteral("FG present: 等不到可用交换链图像（窗口可能最小化）");
+        if (completePendingRecreate(d.get(),
+                                    d->idleProbePending ? 0 : kGpuIdleFirstWaitNs))
+            return AcquireResult::Recovered;
+        if (!d->error.isEmpty())
+            return AcquireResult::OutOfDate;
         return AcquireResult::Timeout;
     }
-    if (result == VK_ERROR_OUT_OF_DATE_KHR)
+    if (!d->acquireState.held && d->needsRecreate)
+        return AcquireResult::OutOfDate;
+
+    quint32 imageIndex = 0;
+    bool suboptimal = false;
+    const RhineVulkanAcquire::Result acquired =
+        d->acquire.acquire(monotonicNs(), &imageIndex, &suboptimal);
+    const VkResult vkResult = d->acquire.lastVkResult();
+
+    if (acquired == RhineVulkanAcquire::Result::Timeout)
+    {
+        if (d->acquireState.held)
+        {
+            if (!d->acquireState.heldWarningLogged)
+            {
+                d->acquireState.heldWarningLogged = true;
+                qWarning().noquote()
+                    << "FG present: acquire 图像" << imageIndex << "等待"
+                    << (RhineVulkanAcquire::kImageFreeWaitNs / 1'000'000ull)
+                    << "ms 未就绪，进入 held（本帧不渲染、不呈现、不提交队列）";
+            }
+            d->error = QStringLiteral("FG present: 等待图像可用超时（held image %1）")
+                           .arg(imageIndex);
+        }
+        else
+        {
+            // vkAcquireNextImageKHR 未分配 image（VK_TIMEOUT / VK_NOT_READY）：
+            // fence 保持 unsignaled，可直接供下一次 acquire 复用。
+            d->error = QStringLiteral("FG present: 等不到可用交换链图像（窗口可能最小化，%1）")
+                           .arg(int(vkResult));
+        }
+        return AcquireResult::Timeout;
+    }
+
+    using AcquireMachine = RhineVulkanAcquire::Machine<PresenterAcquireOps>;
+    auto setAcquireError = [&](const QString &fallback) {
+        switch (d->acquire.lastErrorOp())
+        {
+        case AcquireMachine::ErrorOp::AcquireNextImage:
+            d->error = QStringLiteral("FG present: vkAcquireNextImageKHR 失败（%1）")
+                           .arg(int(vkResult));
+            break;
+        case AcquireMachine::ErrorOp::WaitFence:
+            d->error = QStringLiteral("FG present: 等待 acquire fence 失败（%1）")
+                           .arg(int(vkResult));
+            break;
+        case AcquireMachine::ErrorOp::ResetFence:
+            d->error = QStringLiteral("FG present: 重置 acquire fence 失败（%1）")
+                           .arg(int(vkResult));
+            break;
+        case AcquireMachine::ErrorOp::CreateFence:
+            d->error = QStringLiteral("FG present: 创建 acquire fence 失败（%1）")
+                           .arg(int(vkResult));
+            break;
+        case AcquireMachine::ErrorOp::MissingFence:
+            d->error = QStringLiteral("FG present: 缺少可用的 acquire fence（%1）")
+                           .arg(int(vkResult));
+            break;
+        case AcquireMachine::ErrorOp::None:
+        default:
+            d->error = fallback;
+            break;
+        }
+    };
+
+    if (acquired == RhineVulkanAcquire::Result::OutOfDate)
     {
         d->needsRecreate = true;
         return AcquireResult::OutOfDate;
     }
-    if (result == VK_ERROR_SURFACE_LOST_KHR)
+    if (acquired == RhineVulkanAcquire::Result::SurfaceLost)
     {
         d->needsRecreate = true;
-        d->error = QStringLiteral("FG present: surface 已丢失，需要重建");
+        d->error = QStringLiteral("FG present: surface 已丢失，需要重建（%1）")
+                       .arg(int(vkResult));
         return AcquireResult::Error;
     }
-    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+    if (acquired == RhineVulkanAcquire::Result::Error)
     {
-        d->error = QStringLiteral("FG present: vkAcquireNextImageKHR 失败（%1）").arg(int(result));
+        // 包含 DEVICE_LOST、held 轮询/重置失败、fence 创建失败等；lastError 必含
+        // VkResult 数值，不崩溃也不忙等。若已进入 held，仍只走阻塞度为 0 的轮询。
+        setAcquireError(QStringLiteral("FG present: fence-only acquire 失败（%1）")
+                            .arg(int(vkResult)));
+        if (!d->acquireState.held || d->acquireState.heldWarningLogged)
+            return AcquireResult::Error;
+        d->acquireState.heldWarningLogged = true;
+        qWarning().noquote() << "FG present: acquire 图像" << imageIndex
+                             << QStringLiteral("未能确认可用，进入 held（%1）").arg(int(vkResult));
         return AcquireResult::Error;
     }
-    const bool suboptimal = (result == VK_SUBOPTIMAL_KHR);
+
     if (suboptimal)
         d->needsRecreate = true;
 
-    // 空提交（0 个命令缓冲区）：把"图像已可用"这个信号量转成 Qt 提交能等待的
-    // 信号量，同时让这个帧槽有一个可观测的围栏。Vulkan 允许只带信号量的提交，
-    // 这正是把 acquire 信号量的生命周期和渲染提交对齐的标准做法。
-    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    VkSubmitInfo submit{};
-    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit.waitSemaphoreCount = 1;
-    submit.pWaitSemaphores = &d->acquireSemaphore[slot];
-    submit.pWaitDstStageMask = &waitStage;
-    // 强制空闲模式下 Qt 不会等这个信号量，所以也不能 signal 它，否则它会一直
-    // 停在有信号状态、下一帧再 signal 就非法。
-    submit.signalSemaphoreCount = d->forceIdleSync ? 0u : 1u;
-    submit.pSignalSemaphores = d->forceIdleSync ? nullptr : &d->submitWaitSemaphore[slot];
-    result = d->queueSubmit(d->queue, 1, &submit, d->slotFence[slot]);
-    if (result != VK_SUCCESS)
+    if (acquired == RhineVulkanAcquire::Result::HeldFrame)
     {
-        d->error = QStringLiteral("FG present: 信号量链提交失败（%1）").arg(int(result));
-        return AcquireResult::Error;
+        const quint64 waitedMs = d->acquire.lastHeldWaitNs() / 1'000'000ull;
+        qInfo().noquote() << "FG present: held 图像" << imageIndex << "已归还，恢复呈现（等待"
+                          << waitedMs << "ms）";
+
+        if (d->pendingRecreate)
+        {
+            // fence 已确认 signal 并 reset，held 已清；此刻才允许销毁旧链。重建前仍
+            // 有界确认此前队列工作（含本帧之前的提交）完成；未就绪则保留 pending，
+            // 稍后由后续 resize/acquire 重试，不阻塞 GUI 线程。
+            if (completePendingRecreate(d.get(),
+                                        d->idleProbePending ? 0 : kGpuIdleFirstWaitNs))
+                return AcquireResult::Recovered;
+            if (!d->error.isEmpty())
+            {
+                // createSwapchain 已设 usable=false/lastError；后续 resize 可重试。
+                return AcquireResult::OutOfDate;
+            }
+            return AcquireResult::Timeout;
+        }
     }
-    d->slotInUse[slot] = true;
-    d->submitWaitPending[slot] = !d->forceIdleSync;
 
     if (int(imageIndex) >= d->images.size() || int(imageIndex) >= d->views.size())
     {
@@ -913,10 +1296,8 @@ VulkanPresenter::AcquireResult VulkanPresenter::acquire(Frame *out)
         return AcquireResult::Error;
     }
 
-    d->lastSlot = slot;
     d->lastImageIndex = imageIndex;
-    d->slot = (slot + 1) % kFrameSlots;
-
+    d->acquiredFramePending = true;
     out->imageIndex = imageIndex;
     out->image = d->images[int(imageIndex)];
     out->view = d->views[int(imageIndex)];
@@ -931,22 +1312,38 @@ bool VulkanPresenter::installSubmitParams(QRhi *rhi, const Frame &frame)
         d->error = QStringLiteral("FG present: 注入提交参数前没有可用的交换链");
         return false;
     }
-    if (d->lastSlot < 0 || frame.imageIndex != d->lastImageIndex)
+    if (d->paramsInstalled)
     {
-        d->error = QStringLiteral("FG present: 注入的帧与最近一次 acquire 不匹配");
+        // 前一次注入的提交参数尚未被 present 消费：此时覆盖 QRhi 的参数会丢失
+        // 上一次的 signalSemaphore 交接，拒绝重复注入并保留现状。
+        d->error = QStringLiteral("FG present: 提交参数尚未被 present 消费，拒绝重复注入");
+        return false;
+    }
+    if (!d->acquiredFramePending || frame.imageIndex != d->lastImageIndex)
+    {
+        d->error = QStringLiteral("FG present: 注入的帧与最近一次成功 acquire 不匹配或已被消费");
+        return false;
+    }
+    if (int(frame.imageIndex) >= d->renderDone.size())
+    {
+        d->error = QStringLiteral("FG present: 注入帧的 renderDone 索引越界");
         return false;
     }
 
     if (d->forceIdleSync)
     {
-        // 排障通道：不注入信号量，present 会先 vkDeviceWaitIdle 再呈现。
+        // 排障通道：不注入信号量，present 会在有界 GPU 空闲 fence 确认队列
+        // 工作完成后再呈现。
+        noteGpuWorkSubmitted(d.get());
         d->paramsInstalled = true;
         return true;
     }
 
+    // fence-only acquire 之后没有 acquire semaphore 可等：Qt 的渲染提交直接开始，
+    // 只在完成后 signal 本图对应的 renderDone，供 present 等待。
     d->params = QRhiVulkanQueueSubmitParams{};
-    d->params.waitSemaphoreCount = 1;
-    d->params.waitSemaphores = &d->submitWaitSemaphore[d->lastSlot];
+    d->params.waitSemaphoreCount = 0;
+    d->params.waitSemaphores = nullptr;
     d->params.signalSemaphoreCount = 1;
     d->params.signalSemaphores = &d->renderDone[int(frame.imageIndex)];
     // present 由本类自己做，不需要 QRhi 帮忙挂 present 等待信号量。
@@ -954,6 +1351,7 @@ bool VulkanPresenter::installSubmitParams(QRhi *rhi, const Frame &frame)
     d->params.presentWaitSemaphores = nullptr;
 
     rhi->setQueueSubmitParams(&d->params);
+    noteGpuWorkSubmitted(d.get());
     d->paramsInstalled = true;
     return true;
 }
@@ -968,6 +1366,15 @@ bool VulkanPresenter::present(const Frame &frame, bool *needsRecreate)
         d->error = QStringLiteral("FG present: 交换链不可用");
         return false;
     }
+    if (!d->acquiredFramePending || frame.imageIndex != d->lastImageIndex)
+    {
+        // 只接受最近一次成功 acquire 返回且尚未消费的帧；校验失败不得动其标记。
+        d->error = QStringLiteral("FG present: 呈现的帧不是本次成功 acquire 的图像或已被消费");
+        return false;
+    }
+    // 校验通过即视为本次 acquire 已消费：无论随后呈现成功、OutOfDate、SurfaceLost
+    // 或其它失败，都不能把这帧留给下一次 present；同时令重复 install 被拒绝。
+    d->acquiredFramePending = false;
     if (int(frame.imageIndex) >= d->renderDone.size())
     {
         d->error = QStringLiteral("FG present: 图像索引越界");
@@ -984,11 +1391,23 @@ bool VulkanPresenter::present(const Frame &frame, bool *needsRecreate)
         // 整个 VkDevice 排空，单次 50ms 级，帧生成会退化到同步节奏。以前这条路径完全
         // 静默，排障时只能看到"上屏 55ms"却查不到原因，所以至少要留下一条日志。
         d->warnedIdleFallback = true;
-        qWarning().noquote() << "FG present: 本帧未注入提交参数，退回 vkDeviceWaitIdle 硬同步"
+        qWarning().noquote() << "FG present: 本帧未注入提交参数，退回有界 GPU 空闲 fence 等待"
                              << d->error;
     }
-    if (!waitOnRenderDone && d->deviceWaitIdle)
-        d->deviceWaitIdle(d->device);
+    if (!waitOnRenderDone)
+    {
+        // 用空提交的 fence 覆盖此前队列提交（含本帧 QRhi 渲染），只做有界等待；
+        // GPU 未在时限内完成时取消本帧呈现并返回错误，不把 GUI 线程永久挂起。
+        if (!pollGpuIdle(d.get(), d->idleProbePending ? 0 : kGpuIdleFirstWaitNs))
+        {
+            d->paramsInstalled = false;
+            d->params = {};
+            d->needsRecreate = true;
+            if (d->error.isEmpty())
+                d->error = QStringLiteral("FG present: GPU 未在有界等待内完成，取消本帧呈现");
+            return false;
+        }
+    }
 
     VkPresentInfoKHR info{};
     info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -998,12 +1417,9 @@ bool VulkanPresenter::present(const Frame &frame, bool *needsRecreate)
     info.pSwapchains = &d->swapchain;
     info.pImageIndices = &frame.imageIndex;
 
+    // queuePresent 也是一次队列提交；使空闲确认失效，下一次需要重建时重新探测。
+    noteGpuWorkSubmitted(d.get());
     const VkResult result = d->queuePresent(d->queue, &info);
-    if (waitOnRenderDone && d->lastSlot >= 0 && d->lastSlot < kFrameSlots)
-    {
-        // present 消费了 renderDone，等价于 Qt 的提交已经消费过 submitWaitSemaphore。
-        d->submitWaitPending[d->lastSlot] = false;
-    }
     d->paramsInstalled = false;
     if (result == VK_ERROR_OUT_OF_DATE_KHR)
     {
@@ -1023,7 +1439,7 @@ bool VulkanPresenter::present(const Frame &frame, bool *needsRecreate)
     if (result == VK_SUBOPTIMAL_KHR)
     {
         // Suboptimal 只表示"这张图已经呈现出去，但交换链不再最优"（常见于窗口尺寸刚变）。
-        // 为此整链重建（deviceWaitIdle + 5 张 image/view/semaphore + 全部纹理与管线）代价
+        // 为此整链重建（有界 GPU 空闲等待 + 5 张 image/view/semaphore + 全部纹理与管线）代价
         // 太高，而且重建本身会再吃几帧——实测 gapP50 26ms 与均值 52ms 的双峰就是它造成的。
         // 真正的重建交给 VK_ERROR_OUT_OF_DATE_KHR 与窗口的 Resize/Expose 事件。
         if (!d->warnedSuboptimal)
@@ -1031,6 +1447,8 @@ bool VulkanPresenter::present(const Frame &frame, bool *needsRecreate)
             d->warnedSuboptimal = true;
             qWarning().noquote() << "FG present: 交换链 suboptimal（继续使用，等 OutOfDate 或窗口事件再重建）";
         }
+        // 呈现已提交，本次 acquire 的帧已被消费。
+        d->acquiredFramePending = false;
         notePresentedImage(d.get(), frame.imageIndex);
         return true;
     }
@@ -1039,6 +1457,8 @@ bool VulkanPresenter::present(const Frame &frame, bool *needsRecreate)
         d->error = QStringLiteral("FG present: vkQueuePresentKHR 失败（%1）").arg(int(result));
         return false;
     }
+    // 呈现已提交，本次 acquire 的帧已被消费。
+    d->acquiredFramePending = false;
     notePresentedImage(d.get(), frame.imageIndex);
     return true;
 }
@@ -1069,6 +1489,16 @@ bool VulkanPresenter::ready() const
 QSize VulkanPresenter::extent() const
 {
     return d->extent;
+}
+
+quint64 VulkanPresenter::swapchainGeneration() const
+{
+    return d->swapchainGeneration;
+}
+
+quint64 VulkanPresenter::gpuIdleProbeCount() const
+{
+    return d->gpuIdleWaitCount;
 }
 
 VkFormat VulkanPresenter::colorFormat() const

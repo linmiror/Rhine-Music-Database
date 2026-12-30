@@ -91,6 +91,21 @@ class PresentationShell : public QObject {
     bool frameGenerationActive() const {
         return m_fgAvailable;
     }
+    /// 连续“重建后仍无新帧上屏”的真实失败计数；成功上屏或非失败恢复会清零。
+    int recreateStreak() const {
+        return m_recreateStreak;
+    }
+    bool failed() const {
+        return m_failed;
+    }
+    /// held/延后重建成功恢复的次数（不计入 recreateStreak）。
+    quint64 heldRecoveries() const {
+        return m_heldRecoveries;
+    }
+    /// 关闭时 GPU 未在有界等待内空闲，已主动放弃 GPU 资源交进程回收。
+    bool shutdownAbandoned() const {
+        return m_shutdownAbandoned;
+    }
     QWindow *window() const;
     QImage grabFrame(bool interpolated = false);
     QVariantMap renderState() const;
@@ -125,6 +140,8 @@ class PresentationShell : public QObject {
     bool ensureCompositeResources();
     QRhiShaderResourceBindings *bindingsFor(QRhiTexture *base, QRhiTexture *overlay);
     bool recreateSwapchain();
+    /// 记一次“重建了仍没有新帧上屏”的真实失败；超过阈值即判死并返回 true。
+    bool noteRecreateFailure();
     void syncSizes();
     /// 帧外准备：按最新输入重建上下文并写入相机参数。必须在 beginOffscreenFrame 之前。
     bool armFrameGeneration();
@@ -271,4 +288,6 @@ class PresentationShell : public QObject {
     int m_framesSinceRecreate = 99;
     /// 判定呈现层无法工作。自检循环据此提前结束，不再白等超时。
     bool m_failed = false;
+    quint64 m_heldRecoveries = 0;
+    bool m_shutdownAbandoned = false;
 };

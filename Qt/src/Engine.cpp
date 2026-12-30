@@ -5701,7 +5701,7 @@ int Engine::selfTest() {
  * 使用 iPhone Duo 展开态尺寸（466×678，右侧系统栏占 84pt）渲染真实 GPU 画面，
  * 并同时覆盖经典盒与桌面横屏对照组。
  */
-bool Engine::runPortraitFrostBlurChecks(const QString &root) {
+Engine::PortraitFrostBlurResult Engine::runPortraitFrostBlurChecks(const QString &root) {
     const auto captureRoot = qEnvironmentVariable("RHINE_HUD_CAPTURE_DIR");
     if (!captureRoot.isEmpty()) {
         QDir().mkpath(captureRoot);
@@ -5776,7 +5776,8 @@ bool Engine::runPortraitFrostBlurChecks(const QString &root) {
         return pass;
     };
 
-    const auto renderDuoDetail = [&](bool glassCase, const QString &tag, double panelOpacity = 1.0) {
+    const auto renderDuoDetail = [&](bool glassCase, const QString &tag, double panelOpacity = 1.0,
+                                     bool *renderUnavailable = nullptr) {
         constexpr int duoWidth = 466;
         constexpr int duoHeight = 678;
         constexpr double duoTrailingPoints = 84.;
@@ -5803,7 +5804,7 @@ bool Engine::runPortraitFrostBlurChecks(const QString &root) {
                                {"artist", QStringLiteral("Echo Lab")},
                                {"album", QStringLiteral("Duo")}};
         const QImage image = renderReference(root, frame, item, {}, QSize(duoWidth, duoHeight),
-                                             scene.drawBuffers);
+                                             scene.drawBuffers, nullptr, nullptr, {}, renderUnavailable);
         if (!captureRoot.isEmpty()) {
             image.save(captureRoot + QStringLiteral("/duo-%1.png").arg(tag));
         }
@@ -5811,10 +5812,16 @@ bool Engine::runPortraitFrostBlurChecks(const QString &root) {
     };
 
     bool ok = true;
-    const QImage glassDuo = renderDuoDetail(true, QStringLiteral("glass"));
+    bool renderUnavailable = false;
+    const QImage glassDuo = renderDuoDetail(true, QStringLiteral("glass"), 1.0, &renderUnavailable);
+    if (renderUnavailable) {
+        qInfo().noquote()
+            << QStringLiteral("[frost-blur] SKIP: 参考渲染需要硬件 RHI；无可用 RHI 或 RHI 为软件渲染器（详见上方警告）");
+        return PortraitFrostBlurResult::Skipped;
+    }
     if (glassDuo.isNull()) {
         qCritical() << "[frost-blur] Failed to render Duo glass detail image";
-        return false;
+        return PortraitFrostBlurResult::Failed;
     }
     ok &= checkBandNoGhosting(glassDuo, QStringLiteral("duo-glass-mid"), 0.36, 0.38);
     ok &= checkBandNoGhosting(glassDuo, QStringLiteral("duo-glass-low"), 0.40, 0.44);
@@ -5824,7 +5831,7 @@ bool Engine::runPortraitFrostBlurChecks(const QString &root) {
     const QImage glassOff = renderDuoDetail(true, QStringLiteral("glass-off"), 0.0);
     if (glassHalf.isNull() || glassOff.isNull()) {
         qCritical() << "[frost-blur] Failed to render Duo glass opacity transition images";
-        return false;
+        return PortraitFrostBlurResult::Failed;
     }
     const auto bandDiff = [](const QImage &a, const QImage &b, double y0, double y1) {
         double sum = 0.0;
@@ -5857,7 +5864,7 @@ bool Engine::runPortraitFrostBlurChecks(const QString &root) {
     const QImage classicDuo = renderDuoDetail(false, QStringLiteral("classic"));
     if (classicDuo.isNull()) {
         qCritical() << "[frost-blur] Failed to render Duo classic detail image";
-        return false;
+        return PortraitFrostBlurResult::Failed;
     }
     // 经典盒 0.36..0.38 位于磨砂渐隐上缘，仍可见真实 3D 左边棱双倒角，故检查磨砂内部两段。
     ok &= checkBandNoGhosting(classicDuo, QStringLiteral("duo-classic-low"), 0.40, 0.44);
@@ -5896,7 +5903,7 @@ bool Engine::runPortraitFrostBlurChecks(const QString &root) {
                              .arg(maxLuma, 0, 'f', 1)
                              .arg(desktopOk ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
     ok &= desktopOk;
-    return ok;
+    return ok ? PortraitFrostBlurResult::Passed : PortraitFrostBlurResult::Failed;
 }
 
 void Engine::importLocal(QList<QUrl> urls) {

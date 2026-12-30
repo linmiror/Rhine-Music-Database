@@ -42,8 +42,10 @@ class VulkanPresentationBackend final : public PresentationBackend {
   public:
     ~VulkanPresentationBackend() override {
         destroyDevice();
-        m_window.reset();
-        m_instance.reset();
+        if (!m_abandonGpuResources) {
+            m_window.reset();
+            m_instance.reset();
+        }
     }
     bool initialize(QSize logicalSize, bool vsync, std::optional<QPoint> position) override {
         m_instance = std::make_unique<QVulkanInstance>();
@@ -105,37 +107,91 @@ class VulkanPresentationBackend final : public PresentationBackend {
         return m_instance.get();
     }
     bool resize(QSize size, bool force) override {
-        // 尺寸没变时必须只做判断、不碰 GPU：每重建一次都要 m_rhi->finish()（等设备空闲）
-        // 并重扫全部交换链包装目标，而 VulkanPresenter::resize 内部的"同尺寸就返回"是在
-        // finish() 之后才被调用，省不掉那次硬同步。呈现层在没有尺寸变化时也会一路把尺寸
-        // 同步下来，所以这层去重必须放在 finish() 之前，否则去重形同虚设。
-        if (!force && m_presenter && !m_swapTargets.empty() && size == m_size &&
-            m_swapSize == m_presenter->extent()) {
+        if (!m_presenter) {
+            m_error = QStringLiteral("Vulkan 呈现后端尚未初始化");
+            return false;
+        }
+        // 同尺寸且交换链代次未变的去重：不碰 GPU、不重建包装目标。presenter 的
+        // resize 只在 GPU 空闲确认或有界等待成功后才重建；未就绪时只记录 pending，
+        // 旧目标与旧交换链继续保留，绝不在这里做无上限设备等待。
+        if (!force && !m_swapTargets.empty() && size == m_size &&
+            m_swapSize == m_presenter->extent() &&
+            m_swapGeneration == m_presenter->swapchainGeneration()) {
             ++m_resizeSkips;
             return true;
         }
-        m_rhi->finish();
-        // 只统计重建路径上的等待：release() 里那次 finish 是退出清理，混进来会让
-        // "每重建一次就等一次"的比例失真。
-        ++m_deviceIdleWaits;
-        releaseTargets();
-        if (!m_presenter->resize(size, force)) {
+        const quint64 probesBefore = m_presenter->gpuIdleProbeCount();
+        const bool resized = m_presenter->resize(size, force);
+        m_deviceIdleWaits += m_presenter->gpuIdleProbeCount() - probesBefore;
+        if (!resized) {
             m_error = m_presenter->lastError();
+            // 重建失败后不再保证旧图像包装目标可用；下次 resize 会按新代次重建。
+            releaseTargets();
             return false;
         }
-        // 记下真正生效的尺寸（presenter 会按 surface 能力裁剪），下一次同尺寸判断才对得上。
-        m_size = m_presenter->extent();
-        ++m_swapchainRecreates;
-        return ensureTargets();
+        const quint64 generation = m_presenter->swapchainGeneration();
+        if (generation != m_swapGeneration || m_swapTargets.empty() ||
+            m_swapSize != m_presenter->extent()) {
+            // GPU 已确认空闲（或提交失败），先销毁旧 QRhi 包装目标，再按新交换链
+            // 的 image/view 重建；presenter 延迟重建时代次不变，旧目标保持有效。
+            releaseTargets();
+            m_size = m_presenter->extent();
+            ++m_swapchainRecreates;
+            if (!ensureTargets()) {
+                m_error = m_error.isEmpty()
+                              ? QStringLiteral("重建交换链包装目标失败")
+                              : m_error;
+                return false;
+            }
+        }
+        return true;
     }
     AcquireResult acquire(Frame *frame) override {
         const auto result = m_presenter->acquire(&m_nativeFrame);
+        if (result == VulkanPresenter::AcquireResult::Recovered) {
+            *frame = Frame{};
+            const quint64 generation = m_presenter->swapchainGeneration();
+            if (generation != m_swapGeneration || m_swapTargets.empty() ||
+                m_swapSize != m_presenter->extent()) {
+                // GPU 已在 presenter 内有界确认空闲并重建；先在 CPU 侧重包图像，
+                // 不计数为失败，下一次实时 acquire 即使用新交换链。
+                releaseTargets();
+                m_size = m_presenter->extent();
+                ++m_swapchainRecreates;
+                if (!ensureTargets()) {
+                    m_error = m_error.isEmpty()
+                                  ? QStringLiteral("重建交换链包装目标失败")
+                                  : m_error;
+                    return AcquireResult::Error;
+                }
+            }
+            return AcquireResult::Recovered;
+        }
         frame->imageIndex = m_nativeFrame.imageIndex;
+        if (result == VulkanPresenter::AcquireResult::Ok ||
+            result == VulkanPresenter::AcquireResult::Suboptimal) {
+            const quint64 generation = m_presenter->swapchainGeneration();
+            if (generation != m_swapGeneration || m_swapTargets.empty() ||
+                m_swapSize != m_presenter->extent()) {
+                // 交换链已在别处重建（或上次包装失败）：使用前按最新代次重建包装目标。
+                releaseTargets();
+                m_size = m_presenter->extent();
+                ++m_swapchainRecreates;
+                if (!ensureTargets()) {
+                    m_error = m_error.isEmpty()
+                                  ? QStringLiteral("重建交换链包装目标失败")
+                                  : m_error;
+                    return AcquireResult::Error;
+                }
+            }
+        }
         switch (result) {
         case VulkanPresenter::AcquireResult::Ok:
             return AcquireResult::Ok;
         case VulkanPresenter::AcquireResult::Suboptimal:
             return AcquireResult::Suboptimal;
+        case VulkanPresenter::AcquireResult::Recovered:
+            return AcquireResult::Recovered;
         case VulkanPresenter::AcquireResult::OutOfDate:
             return AcquireResult::OutOfDate;
         case VulkanPresenter::AcquireResult::Timeout:
@@ -216,12 +272,34 @@ class VulkanPresentationBackend final : public PresentationBackend {
         return presented;
     }
     void release() override {
-        if (m_rhi) {
-            m_rhi->finish();
+        if (m_abandonGpuResources) {
+            return;
         }
-        releaseTargets();
         if (m_presenter) {
+            const quint64 probesBefore = m_presenter->gpuIdleProbeCount();
             m_presenter->release();
+            m_deviceIdleWaits += m_presenter->gpuIdleProbeCount() - probesBefore;
+        }
+        // presenter 已做有界 GPU 空闲确认（超时则放弃原生句柄）；随后释放 QRhi
+        // 包装目标。这里不再调用 m_rhi->finish()，避免退出时无上限设备等待。
+        releaseTargets();
+    }
+    bool supportsBoundedIdleConfirmation() const override {
+        return true;
+    }
+    bool confirmGpuIdle(int timeoutMs) override {
+        if (!m_presenter) {
+            return true;
+        }
+        const quint64 probesBefore = m_presenter->gpuIdleProbeCount();
+        const bool idle = m_presenter->confirmGpuIdle(timeoutMs);
+        m_deviceIdleWaits += m_presenter->gpuIdleProbeCount() - probesBefore;
+        return idle;
+    }
+    void abandonGpuResources() override {
+        m_abandonGpuResources = true;
+        if (m_presenter) {
+            m_presenter->abandon();
         }
     }
     bool ready() const override {
@@ -401,6 +479,8 @@ class VulkanPresentationBackend final : public PresentationBackend {
             return false;
         }
         const bool targetsReady = ensureTargets();
+        if (targetsReady)
+            m_swapGeneration = m_presenter->swapchainGeneration();
         // 上面那次赋值是窗口逻辑尺寸，只用于推导 swapchainSize。从这里起 m_size 表示
         // "已生效的交换链尺寸"（像素），与 resize() 的入参同一口径——高 DPI 下逻辑像素
         // 和物理像素永远不相等，混用会让同尺寸判断永远失败、每帧都重建。
@@ -409,6 +489,31 @@ class VulkanPresentationBackend final : public PresentationBackend {
     }
 
     void destroyDevice() {
+        if (m_abandonGpuResources) {
+            // 有界时间内未确认 GPU 空闲：不调用 presenter.release()/releaseTargets()
+            // 或 m_rhi.reset()（QRhiVulkan::destroy 会无上限 vkQueueWaitIdle）。
+            // 故意放弃包装对象、QRhi 设备、Vulkan 实例与窗口，由进程退出回收。
+            for (auto &texture : m_swapTextures)
+                texture.release();
+            for (auto &target : m_swapTargets)
+                target.release();
+            for (auto &pass : m_swapPasses)
+                pass.release();
+            m_swapTextures.clear();
+            m_swapTargets.clear();
+            m_swapPasses.clear();
+            if (m_presenter) {
+                m_presenter->abandon();
+                m_presenter.reset();
+            }
+            m_rhi.release();
+            m_window.release();
+            m_instance.release();
+            m_device = VK_NULL_HANDLE;
+            m_physDev = VK_NULL_HANDLE;
+            m_nativeFrame = {};
+            return;
+        }
         release();
         // 交换链与 render target 先拆，管线缓存数据在 QRhi 还活着时导出。
         m_presenter.reset();
@@ -424,6 +529,7 @@ class VulkanPresentationBackend final : public PresentationBackend {
         m_swapPasses.clear();
         m_swapTextures.clear();
         m_swapSize = {};
+        m_swapGeneration = 0;
     }
     bool ensureTargets() {
         if (!m_presenter || !m_presenter->ready()) {
@@ -434,7 +540,9 @@ class VulkanPresentationBackend final : public PresentationBackend {
         if (count == 0 || extent.isEmpty()) {
             return false;
         }
+        const quint64 generation = m_presenter->swapchainGeneration();
         if (!m_swapTextures.empty() && m_swapSize == extent &&
+            m_swapGeneration == generation &&
             qint32(m_swapTextures.size()) == qint32(count)) {
             return true;
         }
@@ -479,6 +587,7 @@ class VulkanPresentationBackend final : public PresentationBackend {
             m_swapPasses.push_back(std::move(pass));
             m_swapTargets.push_back(std::move(target));
         }
+        m_swapGeneration = generation;
         return true;
     }
     bool m_vsync = true;
@@ -494,6 +603,9 @@ class VulkanPresentationBackend final : public PresentationBackend {
     VkPhysicalDevice m_physDev = VK_NULL_HANDLE;
     QSize m_size;
     QSize m_swapSize;
+    quint64 m_swapGeneration = 0;
+    // GPU 未确认空闲时放弃 GPU 资源所有权，只允许在关闭路径设置。
+    bool m_abandonGpuResources = false;
     quint64 m_swapchainRecreates = 0;
     quint64 m_deviceIdleWaits = 0;
     quint64 m_resizeSkips = 0;

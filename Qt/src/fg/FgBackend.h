@@ -29,9 +29,12 @@ class QRhiTexture;
  *    由本类自己分配。原因：ffxFrameInterpolationPrepare 会无条件注册这三个 UAV，
  *    传空资源会让注册失败、后续 pass 拿到空描述符，属于必崩路径。
  *
- * 线程与时机：所有方法都必须在渲染线程调用；resize()/release() 会销毁 GPU 资源，
- * 只能在帧外调用（GPU 空闲时）。dispatch()/prepare() 必须在 QRhiCommandBuffer 的
- * beginExternal()/endExternal() 之间调用。
+ * 线程与时机：所有方法都必须在渲染线程调用；resize()/release() 只能在帧外调用。
+ * resize() 不再阻塞等待设备空闲：先用至多 20ms 的 GPU 空闲 fence 确认，超时则保留
+ * 旧上下文并排队（返回 false，本帧跳过插值），后续调用以非阻塞轮询重试，GPU 空闲后
+ * 一次性重建到最新尺寸/格式。release() 同样有界；若待定 fence 仍未完成则放弃 GPU
+ * 资源所有权交进程回收（不销毁可能仍在使用的对象）。dispatch()/prepare() 必须在
+ * QRhiCommandBuffer 的 beginExternal()/endExternal() 之间调用。
  */
 class FgBackend : public RhineRender::FrameGenerator
 {
@@ -51,17 +54,26 @@ public:
 
     /// 上下文是否已建立。
     bool available() const;
+    /// 是否已有排队的 resize 在等待 GPU 空闲确认（此时旧上下文保留但不再用于插值）。
+    bool resizePending() const;
+    /// 已提交的 GPU 空闲探针次数（诊断与测试用）。
+    quint64 gpuIdleProbeCount() const;
+    /// 最近一次 release() 是否因 GPU 未在界内空闲而放弃了 GPU 资源所有权。
+    bool releaseAbandoned() const;
 
     /**
      * 按渲染尺寸与显示尺寸创建/重建 OF 与 FI 上下文，以及全部内部资源。
      * colorFormat 是 color/colorHudLess/output 的格式，必须与调用方实际使用的
      * 纹理一致——SDK 会用它在 create 时校验精度组，并在 dispatch 时校验格式。
-     * 尺寸与格式都没变时是空操作。
+     * 尺寸与格式都没变时是空操作（不提交探针）。已有旧上下文且需要重建时，以有界
+     * GPU 空闲 fence 确认；超时返回 false、保留旧上下文并排队，之后每次调用非阻塞
+     * 轮询，成功后只重建一次到最新请求。
      */
     bool resize(QRhi *rhi, QSize renderSize, QSize displaySize,
                 QRhiTexture::Format colorFormat = QRhiTexture::RGBA16F);
 
-    /// 销毁上下文与内部资源。调用前必须保证 GPU 不再使用这些资源。
+    /// 销毁上下文与内部资源；有界等待待定 GPU 空闲 fence，超时则放弃 GPU 资源所有权
+    /// 交进程回收（releaseAbandoned() 为 true）。
     void release();
 
 

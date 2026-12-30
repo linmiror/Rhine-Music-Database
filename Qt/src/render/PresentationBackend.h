@@ -18,7 +18,7 @@ namespace RhineRender {
  */
 class PresentationBackend {
   public:
-    enum class AcquireResult { Ok, Suboptimal, OutOfDate, Timeout, Error };
+    enum class AcquireResult { Ok, Suboptimal, Recovered, OutOfDate, Timeout, Error };
     struct Frame {
         quint32 imageIndex = 0;
     };
@@ -37,6 +37,13 @@ class PresentationBackend {
     virtual bool finishTarget(QRhiCommandBuffer *commands, const Frame &frame) = 0;
     virtual bool endFrame(const Frame &frame, bool rendered) = 0;
     virtual void release() = 0;
+    /// 是否支持用有界 GPU 空闲 fence 确认（Vulkan 后端）。
+    virtual bool supportsBoundedIdleConfirmation() const { return false; }
+    /// 在 timeoutMs 内确认此前后端提交的 GPU 工作已完成；不支持的后端返回 true。
+    virtual bool confirmGpuIdle(int timeoutMs) { (void)timeoutMs; return true; }
+    /// GPU 未在有界时间内空闲时放弃 GPU 资源的所有权，交给进程回收；
+    /// 实现不得再做无上限的 finish/deviceWaitIdle/QRhi 析构。
+    virtual void abandonGpuResources() {}
     virtual bool ready() const = 0;
     virtual QSize extent() const = 0;
     virtual quint32 imageCount() const = 0;

@@ -348,7 +348,8 @@ class Engine : public QObject {
     }
     bool ready() const;
     int selfTest();
-    static bool runPortraitFrostBlurChecks(const QString &root);
+    enum class PortraitFrostBlurResult { Passed, Failed, Skipped };
+    static PortraitFrostBlurResult runPortraitFrostBlurChecks(const QString &root);
     Host host;
     NativeScene scene;
     std::unique_ptr<NativeApplication> app;

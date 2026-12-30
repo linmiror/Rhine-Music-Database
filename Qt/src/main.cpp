@@ -881,7 +881,11 @@ int main(int argc, char **argv) {
     if (test) {
 #if !RHINE_IN_PROCESS_PLAYBACK
         if (args.contains("--portrait-frost-blur")) {
-            return Engine::runPortraitFrostBlurChecks(root) ? 0 : 1;
+            const auto result = Engine::runPortraitFrostBlurChecks(root);
+            if (result == Engine::PortraitFrostBlurResult::Passed) {
+                return 0;
+            }
+            return result == Engine::PortraitFrostBlurResult::Skipped ? 77 : 1;
         }
         const bool playlistInput = args.contains("--playlist-input");
         if (playlistInput || args.contains("--login-input")) {

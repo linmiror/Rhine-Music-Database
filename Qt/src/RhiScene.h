@@ -45,4 +45,5 @@ class RhiScene : public QQuickRhiItem {
 QImage renderReference(const QString &root, const QJsonObject &frame, const QJsonObject &item,
                        const QImage &cover, QSize size, const SceneDrawBuffers &buffers = {},
                        quint64 *drawCalls = nullptr, const RhineRender::Settings *settings = nullptr,
-                       const QHash<QString, QColor> &spineColors = {});
+                       const QHash<QString, QColor> &spineColors = {},
+                       bool *renderUnavailable = nullptr);

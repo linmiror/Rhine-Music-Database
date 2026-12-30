@@ -40,7 +40,13 @@ constexpr int kOpticalFlowBlockSize = 8;
 struct VkFns
 {
     PFN_vkGetDeviceProcAddr getDeviceProcAddr = nullptr;
-    PFN_vkDeviceWaitIdle deviceWaitIdle = nullptr;
+    // GPU 空闲确认用空 submit + fence，不在 GUI 线程调用无超时的 vkDeviceWaitIdle。
+    PFN_vkQueueSubmit queueSubmit = nullptr;
+    PFN_vkGetFenceStatus getFenceStatus = nullptr;
+    PFN_vkCreateFence createFence = nullptr;
+    PFN_vkDestroyFence destroyFence = nullptr;
+    PFN_vkWaitForFences waitForFences = nullptr;
+    PFN_vkResetFences resetFences = nullptr;
     PFN_vkCreateImage createImage = nullptr;
     PFN_vkDestroyImage destroyImage = nullptr;
     PFN_vkGetImageMemoryRequirements getImageMemoryRequirements = nullptr;
@@ -435,7 +441,12 @@ bool loadVkFns(const QRhiVulkanNativeHandles *handles, VkFns *fns, QString *erro
         return fns->getDeviceProcAddr(handles->dev, name);
     };
 
-    fns->deviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(loadDevice("vkDeviceWaitIdle"));
+    fns->queueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(loadDevice("vkQueueSubmit"));
+    fns->getFenceStatus = reinterpret_cast<PFN_vkGetFenceStatus>(loadDevice("vkGetFenceStatus"));
+    fns->createFence = reinterpret_cast<PFN_vkCreateFence>(loadDevice("vkCreateFence"));
+    fns->destroyFence = reinterpret_cast<PFN_vkDestroyFence>(loadDevice("vkDestroyFence"));
+    fns->waitForFences = reinterpret_cast<PFN_vkWaitForFences>(loadDevice("vkWaitForFences"));
+    fns->resetFences = reinterpret_cast<PFN_vkResetFences>(loadDevice("vkResetFences"));
     fns->createImage = reinterpret_cast<PFN_vkCreateImage>(loadDevice("vkCreateImage"));
     fns->destroyImage = reinterpret_cast<PFN_vkDestroyImage>(loadDevice("vkDestroyImage"));
     fns->getImageMemoryRequirements = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
@@ -448,7 +459,9 @@ bool loadVkFns(const QRhiVulkanNativeHandles *handles, VkFns *fns, QString *erro
     fns->getPhysicalDeviceMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
         handles->inst->getInstanceProcAddr("vkGetPhysicalDeviceMemoryProperties"));
 
-    if (!fns->deviceWaitIdle || !fns->createImage || !fns->destroyImage
+    if (!fns->queueSubmit || !fns->getFenceStatus || !fns->createFence || !fns->destroyFence
+        || !fns->waitForFences || !fns->resetFences
+        || !fns->createImage || !fns->destroyImage
         || !fns->getImageMemoryRequirements || !fns->allocateMemory || !fns->freeMemory
         || !fns->bindImageMemory || !fns->cmdPipelineBarrier
         || !fns->getPhysicalDeviceMemoryProperties)
@@ -476,6 +489,15 @@ struct FgBackend::Private
     bool warnedHudLess = false;
     quint64 frameID = 0;
     quint32 dispatchDebugFlags = 0;
+    // 延后重建状态：GPU 未在界内空闲时保留旧上下文（不再用于插值），
+    // 后续 resize 只做非阻塞轮询并合并到最新请求。
+    bool resizePending = false;
+    QRhi *pendingRhi = nullptr;
+    QSize pendingRenderSize;
+    QSize pendingDisplaySize;
+    QRhiTexture::Format pendingColorFormat = QRhiTexture::RGBA16F;
+    quint64 idleProbeCount = 0;
+    bool releaseAbandoned = false;
 
     float nearPlane = 5.0f;
     float farPlane = 300.0f;
@@ -496,6 +518,9 @@ struct FgBackend::Private
     VkFns fns;
     VkDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkFence idleFence = VK_NULL_HANDLE;
+    bool idleProbePending = false;
     VkPhysicalDeviceMemoryProperties memoryProperties{};
     FfxDevice ffxDevice = nullptr;
 
@@ -527,6 +552,79 @@ struct FgBackend::Private
 
     // 交给上层的插值帧。用 QRhiTexture 而不是裸图，调用方可以直接采样/拷贝。
     std::unique_ptr<QRhiTexture> outputTexture;
+
+    // 空 submit 的完成 fence 覆盖同一队列上此前提交的全部工作。只在 resize / release
+    // 真正需要确认 GPU 空闲时按需提交；正常帧不增加任何探针或等待。
+    bool submitIdleProbe()
+    {
+        if (idleProbePending)
+            return true;
+        if (device == VK_NULL_HANDLE || queue == VK_NULL_HANDLE || !fns.queueSubmit
+            || !fns.getFenceStatus || !fns.createFence || !fns.destroyFence
+            || !fns.waitForFences || !fns.resetFences)
+        {
+            if (error.isEmpty())
+                error = QStringLiteral("FG: GPU 空闲探针缺少必要的函数或队列");
+            return false;
+        }
+        if (idleFence == VK_NULL_HANDLE)
+        {
+            VkFenceCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            const VkResult created = fns.createFence(device, &info, nullptr, &idleFence);
+            if (created != VK_SUCCESS)
+            {
+                error = QStringLiteral("FG: 创建 GPU 空闲 fence 失败（%1）").arg(int(created));
+                return false;
+            }
+        }
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        const VkResult submitted = fns.queueSubmit(queue, 1, &submit, idleFence);
+        if (submitted != VK_SUCCESS)
+        {
+            error = QStringLiteral("FG: 提交 GPU 空闲探针失败（%1）").arg(int(submitted));
+            return false;
+        }
+        idleProbePending = true;
+        ++idleProbeCount;
+        return true;
+    }
+
+    bool finishIdleProbe()
+    {
+        const VkResult reset = fns.resetFences(device, 1, &idleFence);
+        if (reset != VK_SUCCESS)
+        {
+            error = QStringLiteral("FG: 重置 GPU 空闲 fence 失败（%1）").arg(int(reset));
+            return false;
+        }
+        idleProbePending = false;
+        return true;
+    }
+
+    bool pollIdle(quint64 timeoutNs)
+    {
+        if (!submitIdleProbe())
+            return false;
+        VkResult status = fns.getFenceStatus(device, idleFence);
+        if (status == VK_SUCCESS)
+            return finishIdleProbe();
+        if (status != VK_NOT_READY)
+        {
+            error = QStringLiteral("FG: 查询 GPU 空闲 fence 失败（%1）").arg(int(status));
+            return false;
+        }
+        if (timeoutNs == 0)
+            return false;
+        status = fns.waitForFences(device, 1, &idleFence, VK_TRUE, timeoutNs);
+        if (status == VK_SUCCESS)
+            return finishIdleProbe();
+        if (status == VK_TIMEOUT)
+            return false;
+        error = QStringLiteral("FG: 等待 GPU 空闲 fence 失败（%1）").arg(int(status));
+        return false;
+    }
 #endif
 };
 
@@ -559,7 +657,22 @@ bool FgBackend::supported(QRhi *rhi)
 
 bool FgBackend::available() const
 {
-    return d->ready;
+    return d->ready && !d->resizePending;
+}
+
+bool FgBackend::resizePending() const
+{
+    return d->resizePending;
+}
+
+quint64 FgBackend::gpuIdleProbeCount() const
+{
+    return d->idleProbeCount;
+}
+
+bool FgBackend::releaseAbandoned() const
+{
+    return d->releaseAbandoned;
 }
 
 bool FgBackend::resize(QRhi *rhi, QSize renderSize, QSize displaySize,
@@ -604,18 +717,74 @@ bool FgBackend::resize(QRhi *rhi, QSize renderSize, QSize displaySize,
         return false;
     }
 
-    if (d->ready && d->rhi == rhi && d->renderSize == renderSize && d->displaySize == displaySize
-        && d->colorFormat == colorFormat)
+
+    const bool matchesReady = d->ready && d->rhi == rhi && d->renderSize == renderSize
+                              && d->displaySize == displaySize
+                              && d->colorFormat == colorFormat;
+    if (matchesReady && !d->resizePending)
         return true;
 
-    // 重建会释放 GPU 资源，必须先等 GPU 空闲；resize 本来就不在帧内，这里多等
-    // 一次比留下悬空资源安全。
-    if (d->device != VK_NULL_HANDLE && d->fns.deviceWaitIdle)
-        d->fns.deviceWaitIdle(d->device);
+    if (d->resizePending)
+    {
+        if (d->pendingRhi != rhi)
+        {
+            d->error = QStringLiteral("FG: 帧生成上下文属于另一台 QRhi");
+            return false;
+        }
+        // 多次 resize 只保留最新目标；后续轮询一律非阻塞（首次才最多等 20ms）。
+        d->pendingRenderSize = renderSize;
+        d->pendingDisplaySize = displaySize;
+        d->pendingColorFormat = colorFormat;
+        if (!d->pollIdle(0))
+            return false;
+        rhi = d->pendingRhi;
+        renderSize = d->pendingRenderSize;
+        displaySize = d->pendingDisplaySize;
+        colorFormat = d->pendingColorFormat;
+        d->resizePending = false;
+        d->pendingRhi = nullptr;
+        d->pendingRenderSize = QSize();
+        d->pendingDisplaySize = QSize();
+        d->pendingColorFormat = QRhiTexture::RGBA16F;
+        if (d->ready && d->rhi == rhi && d->renderSize == renderSize
+            && d->displaySize == displaySize && d->colorFormat == colorFormat)
+            return true;
+        // GPU 已确认空闲：释放旧上下文并重建到最新目标。
+    }
+    else if (d->ready)
+    {
+        // 旧上下文可能仍被 GPU 使用：先排队目标，并用至多 20ms 的空闲 fence 探测。
+        // 超时则保留旧上下文（available() 为 false → 本帧跳过插值），后续非阻塞轮询。
+        d->pendingRhi = rhi;
+        d->pendingRenderSize = renderSize;
+        d->pendingDisplaySize = displaySize;
+        d->pendingColorFormat = colorFormat;
+        d->resizePending = true;
+        if (!d->pollIdle(20'000'000ull))
+        {
+            if (!d->idleProbePending)
+            {
+                // 探针未提交就失败：撤销排队，旧上下文完全未受影响。
+                d->resizePending = false;
+                d->pendingRhi = nullptr;
+                d->pendingRenderSize = QSize();
+                d->pendingDisplaySize = QSize();
+                d->pendingColorFormat = QRhiTexture::RGBA16F;
+            }
+            return false;
+        }
+        d->resizePending = false;
+        d->pendingRhi = nullptr;
+        d->pendingRenderSize = QSize();
+        d->pendingDisplaySize = QSize();
+        d->pendingColorFormat = QRhiTexture::RGBA16F;
+    }
+    // 到这里要么没有旧上下文，要么 GPU 空闲 fence 已确认完成，销毁/重建安全。
     release();
 
     const auto *handles = static_cast<const QRhiVulkanNativeHandles *>(rhi->nativeHandles());
-    if (!handles || handles->dev == VK_NULL_HANDLE || handles->physDev == VK_NULL_HANDLE)
+    if (!handles || handles->dev == VK_NULL_HANDLE || handles->physDev == VK_NULL_HANDLE
+        || handles->gfxQueue == VK_NULL_HANDLE)
     {
         d->error = QStringLiteral("FG: QRhi 没有提供 Vulkan 原生句柄");
         return false;
@@ -623,6 +792,7 @@ bool FgBackend::resize(QRhi *rhi, QSize renderSize, QSize displaySize,
 
     d->device = handles->dev;
     d->physicalDevice = handles->physDev;
+    d->queue = handles->gfxQueue;
     if (!loadVkFns(handles, &d->fns, &d->error))
         return false;
 
@@ -794,40 +964,97 @@ bool FgBackend::resize(QRhi *rhi, QSize renderSize, QSize displaySize,
 void FgBackend::release()
 {
 #if defined(RHINE_FSR3_VULKAN)
-    // 先销毁 effect：它们内部还会通过后端释放自己的资源，而后端的状态全在
-    // scratch 里，scratch 必须活到这一步之后。
-    if (d->fiCreated)
-        ffxFrameInterpolationContextDestroy(&d->fiContext);
-    if (d->ofCreated)
-        ffxOpticalflowContextDestroy(&d->ofContext);
-    d->fiContext = {};
-    d->ofContext = {};
-    d->fiCreated = false;
-    d->ofCreated = false;
 
-    destroyRawImage(d->device, d->fns, &d->dilatedDepth);
-    destroyRawImage(d->device, d->fns, &d->dilatedMotionVectors);
-    destroyRawImage(d->device, d->fns, &d->reconstructedPrevDepth);
-    destroyRawImage(d->device, d->fns, &d->opticalFlowVector);
-    destroyRawImage(d->device, d->fns, &d->opticalFlowSceneChangeDetection);
 
-    d->outputTexture.reset();
-    d->ofInterface = {};
-    d->fiInterface = {};
-    d->ofScratch.clear();
-    d->ofScratch.shrink_to_fit();
-    d->fiScratch.clear();
-    d->fiScratch.shrink_to_fit();
-    d->ffxDevice = nullptr;
-    d->device = VK_NULL_HANDLE;
-    d->physicalDevice = VK_NULL_HANDLE;
-    d->opticalFlowWidth = 0;
-    d->opticalFlowHeight = 0;
+    d->releaseAbandoned = false;
+    bool abandon = false;
+    if (d->idleProbePending)
+    {
+        // 非阻塞确认一次；仍被 GPU 占用（超时或错误）则不得销毁旧资源。
+        if (!d->pollIdle(0) && d->idleProbePending)
+            abandon = true;
+    }
+    if (abandon)
+    {
+        // 有界释放：故意放弃 GPU 资源所有权交进程回收，不调用 SDK 销毁、
+        // vkDestroyImage/vkFreeMemory、QRhiTexture 析构或 vkDestroyFence。
+        d->fiContext = {};
+        d->ofContext = {};
+        d->fiCreated = false;
+        d->ofCreated = false;
+        d->dilatedDepth = {};
+        d->dilatedMotionVectors = {};
+        d->reconstructedPrevDepth = {};
+        d->opticalFlowVector = {};
+        d->opticalFlowSceneChangeDetection = {};
+        d->outputTexture.release();
+        d->ofInterface = {};
+        d->fiInterface = {};
+        d->ofScratch.clear();
+        d->ofScratch.shrink_to_fit();
+        d->fiScratch.clear();
+        d->fiScratch.shrink_to_fit();
+        d->ffxDevice = nullptr;
+        d->idleFence = VK_NULL_HANDLE;
+        d->idleProbePending = false;
+        d->queue = VK_NULL_HANDLE;
+        d->device = VK_NULL_HANDLE;
+        d->physicalDevice = VK_NULL_HANDLE;
+        d->opticalFlowWidth = 0;
+        d->opticalFlowHeight = 0;
+        d->releaseAbandoned = true;
+    }
+    else
+    {
+        // GPU 空闲已确认（或无待定探针，无在途 FG 工作）：正常销毁。
+        // 先销毁 effect：它们内部还会通过后端释放自己的资源，而后端的状态全在
+        // scratch 里，scratch 必须活到这一步之后。
+        if (d->fiCreated)
+            ffxFrameInterpolationContextDestroy(&d->fiContext);
+        if (d->ofCreated)
+            ffxOpticalflowContextDestroy(&d->ofContext);
+        d->fiContext = {};
+        d->ofContext = {};
+        d->fiCreated = false;
+        d->ofCreated = false;
+
+        destroyRawImage(d->device, d->fns, &d->dilatedDepth);
+        destroyRawImage(d->device, d->fns, &d->dilatedMotionVectors);
+        destroyRawImage(d->device, d->fns, &d->reconstructedPrevDepth);
+        destroyRawImage(d->device, d->fns, &d->opticalFlowVector);
+        destroyRawImage(d->device, d->fns, &d->opticalFlowSceneChangeDetection);
+
+        d->outputTexture.reset();
+        d->ofInterface = {};
+        d->fiInterface = {};
+        d->ofScratch.clear();
+        d->ofScratch.shrink_to_fit();
+        d->fiScratch.clear();
+        d->fiScratch.shrink_to_fit();
+        d->ffxDevice = nullptr;
+        d->opticalFlowWidth = 0;
+        d->opticalFlowHeight = 0;
+        d->idleProbePending = false;
+        if (d->idleFence != VK_NULL_HANDLE)
+        {
+            if (d->device != VK_NULL_HANDLE && d->fns.destroyFence)
+                d->fns.destroyFence(d->device, d->idleFence, nullptr);
+            d->idleFence = VK_NULL_HANDLE;
+        }
+        d->device = VK_NULL_HANDLE;
+        d->physicalDevice = VK_NULL_HANDLE;
+        d->queue = VK_NULL_HANDLE;
+    }
 #endif
     d->ready = false;
     d->rhi = nullptr;
     d->renderSize = QSize();
     d->displaySize = QSize();
+    d->resizePending = false;
+    d->pendingRhi = nullptr;
+    d->pendingRenderSize = QSize();
+    d->pendingDisplaySize = QSize();
+    d->pendingColorFormat = QRhiTexture::RGBA16F;
     d->needsInitialTransition = false;
     d->reset = true;
     d->frameID = 0;
@@ -902,7 +1129,7 @@ bool FgBackend::prepare(QRhi *rhi, QRhiCommandBuffer *commandBuffer, QRhiTexture
     return false;
 #else
     d->error.clear();
-    if (!d->ready || rhi != d->rhi)
+    if (!d->ready || d->resizePending || rhi != d->rhi)
     {
         d->error = QStringLiteral("FG: prepare 前没有可用的上下文");
         return false;
@@ -1042,7 +1269,7 @@ bool FgBackend::dispatch(QRhi *rhi, QRhiCommandBuffer *commandBuffer, QRhiTextur
     return false;
 #else
     d->error.clear();
-    if (!d->ready || rhi != d->rhi)
+    if (!d->ready || d->resizePending || rhi != d->rhi)
     {
         d->error = QStringLiteral("FG: dispatch 前没有可用的上下文");
         return false;
